@@ -135,7 +135,7 @@ class ADC_Security_Events_Table extends WP_List_Table {
 			<select name="event_type" id="adc-filter-event-type">
 				<option value=""><?php esc_html_e( 'All types', 'adc-security' ); ?></option>
 				<?php foreach ( (array) $types as $type ) : ?>
-					<option value="<?php echo esc_attr( $type ); ?>" <?php selected( $filters['type'], $type ); ?>><?php echo esc_html( $type ); ?></option>
+					<option value="<?php echo esc_attr( $type ); ?>" <?php selected( $filters['type'], $type ); ?>><?php echo esc_html( ADC_Security_Events::label( $type ) ); ?></option>
 				<?php endforeach; ?>
 			</select>
 			<label class="screen-reader-text" for="adc-filter-severity"><?php esc_html_e( 'Filter by severity', 'adc-security' ); ?></label>
@@ -162,7 +162,7 @@ class ADC_Security_Events_Table extends WP_List_Table {
 			case 'event_time':
 				return esc_html( $item['event_time'] );
 			case 'event_type':
-				return esc_html( $item['event_type'] );
+				return '<span title="' . esc_attr( $item['event_type'] ) . '">' . esc_html( ADC_Security_Events::label( $item['event_type'] ) ) . '</span>';
 			case 'severity':
 				$severity = (int) $item['severity'];
 				$label    = isset( self::$severity_labels[ $severity ] ) ? self::$severity_labels[ $severity ] : $severity;

@@ -87,6 +87,7 @@ $expected_keys = array(
 	'disable_upload_php',
 	'disable_includes_php',
 	'disable_cache_php',
+	'limit_request_body',
 	'block_directory_browsing',
 );
 

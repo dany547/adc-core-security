@@ -30,6 +30,7 @@ class ADC_Security_Score {
 	 *                                - 'admins_without_2fa'   int, number of administrators without 2FA enabled
 	 *                                - 'integrity_issues'     int, count of file integrity findings (null/absent = not yet scanned, doesn't count against the score)
 	 *                                - 'vulnerability_issues' int, count of flagged plugins (null/absent = not yet scanned)
+	 *                                - 'php_needs_upgrade'    bool, PHP version still lacks the CVE-2026-109618/109619 fix (absent = unknown, doesn't count)
 	 *                                - 'woocommerce_active'   bool, adds the store-specific checks when true
 	 *
 	 * @return array{score:int,grade:string,checks:array}
@@ -143,7 +144,7 @@ class ADC_Security_Score {
 				'label'  => 'Admin session expiration enforced',
 				'passed' => ! empty( $options['admin_session_expiration_enabled'] ),
 				'weight' => 4,
-				'tab'    => 'hardening',
+				'tab'    => 'login',
 			),
 			array(
 				'id'     => 'admins_2fa',
@@ -171,6 +172,16 @@ class ADC_Security_Score {
 				'passed' => 0 === (int) $vulnerability_issues,
 				'weight' => 6,
 				'tab'    => 'support',
+			);
+		}
+
+		if ( array_key_exists( 'php_needs_upgrade', $extra ) ) {
+			$checks[] = array(
+				'id'     => 'php_patched',
+				'label'  => 'PHP version includes the CVE-2026-109618/109619 fixes',
+				'passed' => ! $extra['php_needs_upgrade'],
+				'weight' => 10,
+				'tab'    => '',
 			);
 		}
 

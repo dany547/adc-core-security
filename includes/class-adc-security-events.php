@@ -36,6 +36,47 @@ class ADC_Security_Events {
 	 */
 	const MAX_ROWS = 20000;
 
+	/**
+	 * Return a human-readable label for an event type.
+	 *
+	 * @param string $type Event type slug.
+	 * @return string
+	 */
+	public static function label( $type ) {
+		$labels = array(
+			'login_success'       => 'Successful login',
+			'login_failed'        => 'Failed login',
+			'lockout'             => 'IP locked out',
+			'ip_denied'           => 'IP denied',
+			'user_created'        => 'User created',
+			'user_deleted'        => 'User deleted',
+			'role_changed'        => 'User role changed',
+			'plugin_activated'    => 'Plugin activated',
+			'plugin_deactivated'  => 'Plugin deactivated',
+			'theme_switched'      => 'Theme switched',
+			'settings_changed'    => 'Settings changed',
+			'core_updated'        => 'WordPress updated',
+			'2fa_enabled'         => 'Two-factor authentication enabled',
+			'2fa_disabled'        => 'Two-factor authentication disabled',
+			'2fa_success'         => 'Two-factor authentication successful',
+			'2fa_failed'          => 'Two-factor authentication failed',
+			'2fa_locked'          => 'Two-factor authentication locked',
+			'2fa_recovery_used'   => 'Two-factor recovery code used',
+			'2fa_reauth_failed'   => 'Two-factor reauthentication failed',
+			'rate_limited'        => 'Rate limit reached',
+			'integrity_alert'     => 'File integrity alert',
+			'virtual_patch'       => 'Firewall rule matched',
+			'woo_checkout_blocked'       => 'WooCommerce checkout blocked',
+			'woo_checkout_flagged'       => 'WooCommerce checkout flagged',
+			'woo_registration_blocked'   => 'WooCommerce registration blocked',
+			'woo_registration_flagged'   => 'WooCommerce registration flagged',
+			'woo_lost_password_blocked'  => 'WooCommerce password reset blocked',
+			'woo_lost_password_flagged'  => 'WooCommerce password reset flagged',
+		);
+
+		return isset( $labels[ $type ] ) ? $labels[ $type ] : ucfirst( str_replace( '_', ' ', $type ) );
+	}
+
 	public function __construct() {
 		add_action( 'wp_login_failed', array( $this, 'on_login_failed' ), 20, 1 );
 		add_action( 'wp_login', array( $this, 'on_login_success' ), 20, 2 );

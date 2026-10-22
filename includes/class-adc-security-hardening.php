@@ -204,6 +204,8 @@ class ADC_Security_Hardening {
 			$this->init_admin_username_alert();
 		}
 
+		$this->init_php_version_alert();
+
 		$this->init_auto_updates();
 	}
 
@@ -760,6 +762,73 @@ class ADC_Security_Hardening {
 		}
 
 		update_user_meta( get_current_user_id(), 'adc_security_dismiss_admin_username_notice', 1 );
+
+		wp_safe_redirect( wp_get_referer() ? wp_get_referer() : admin_url() );
+		exit;
+	}
+
+	// -------------------------------------------------------------------------
+	// Unpatched PHP Alert (CVE-2026-109618 / CVE-2026-109619)
+	// -------------------------------------------------------------------------
+
+	const PHP_NOTICE_META = 'adc_security_dismiss_php_notice';
+	const PHP_NOTICE_DAYS = 7;
+
+	/**
+	 * Register the admin notice for a PHP version without the core flaw fixes.
+	 */
+	private function init_php_version_alert() {
+		add_action( 'admin_notices', array( $this, 'render_php_version_notice' ) );
+		add_action( 'admin_post_adc_security_dismiss_php_notice', array( $this, 'handle_dismiss_php_notice' ) );
+	}
+
+	/**
+	 * Warn administrators that PHP needs an upgrade. Dismissed for a week.
+	 */
+	public function render_php_version_notice() {
+		if ( ! current_user_can( 'manage_options' ) || ! ADC_Security_Php_Status::needs_upgrade( PHP_VERSION ) ) {
+			return;
+		}
+
+		$user_id   = get_current_user_id();
+		$dismissed = $user_id ? (int) get_user_meta( $user_id, self::PHP_NOTICE_META, true ) : 0;
+		if ( $dismissed && time() - $dismissed < self::PHP_NOTICE_DAYS * DAY_IN_SECONDS ) {
+			return;
+		}
+
+		$php = ADC_Security_Php_Status::assess( PHP_VERSION );
+		$ask = ADC_Security_Php_Status::STATE_EOL === $php['state'] ? 'PHP 8.2 or newer' : 'PHP ' . $php['fixed'] . ' or newer';
+
+		$dismiss_url = wp_nonce_url(
+			admin_url( 'admin-post.php?action=adc_security_dismiss_php_notice' ),
+			'adc_security_dismiss_php_notice'
+		);
+
+		echo '<div class="notice notice-error"><p>' .
+			esc_html(
+				sprintf(
+					/* translators: 1: PHP version, 2: CVE ids, 3: PHP version to ask for */
+					__( 'ADC Security: this site runs PHP %1$s, which is affected by %2$s (remote code execution without logging in). A plugin cannot fix this: ask your host to upgrade to %3$s. If your host backports fixes, ask them to confirm this version is patched.', 'adc-security' ),
+					PHP_VERSION,
+					ADC_Security_Php_Status::CVES,
+					$ask
+				)
+			) .
+			' <a href="' . esc_url( $dismiss_url ) . '">' . esc_html__( 'Remind me in a week', 'adc-security' ) . '</a>' .
+			'</p></div>';
+	}
+
+	/**
+	 * Hide the PHP notice for the current user for a week.
+	 */
+	public function handle_dismiss_php_notice() {
+		check_admin_referer( 'adc_security_dismiss_php_notice' );
+
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You do not have permission to perform this action.', 'adc-security' ) );
+		}
+
+		update_user_meta( get_current_user_id(), self::PHP_NOTICE_META, time() );
 
 		wp_safe_redirect( wp_get_referer() ? wp_get_referer() : admin_url() );
 		exit;

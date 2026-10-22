@@ -99,6 +99,13 @@ class ADC_Security_Htaccess {
 					'</IfModule>',
 				),
 			),
+			'limit_request_body' => array(
+				'label'       => 'Limit request size to 128 MB',
+				'description' => 'Apache rejects any request body larger than 128 MB before PHP runs. This narrows the out-of-memory trigger of the PHP flaws CVE-2026-109618 and CVE-2026-109619, but it does not replace upgrading PHP. Do not enable if you upload files larger than 128 MB. Needs AllowOverride All; if the site shows a 500 error after applying, revert.',
+				'lines'       => array(
+					'LimitRequestBody 134217728',
+				),
+			),
 			'block_directory_browsing' => array(
 				'label'       => 'Block directory browsing',
 				'description' => 'Disables directory index listings for directories without an index file.',

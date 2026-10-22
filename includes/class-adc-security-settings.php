@@ -78,6 +78,7 @@ class ADC_Security_Settings {
 			'adc_security_login_section',
 			array(
 				'label_for' => 'custom_login_slug',
+				'prefix'    => trailingslashit( home_url() ),
 				'description' => 'Enter a custom slug for your login page (e.g., "my-secret-login"). This hides the default <code>wp-login.php</code> and redirects unauthorized access to the home page.',
 			)
 		);
@@ -230,7 +231,8 @@ class ADC_Security_Settings {
             'adc_security_login_section',
             array(
                 'label_for' => 'admin_session_expiration_days',
-                'description' => 'Number of days before an admin session expires (1&ndash;30). Default: 7.',
+                'default' => 7,
+                'description' => 'Number of days before an admin session expires (1&ndash;30).',
                 'min' => 1,
                 'max' => 30,
             )
@@ -299,9 +301,13 @@ class ADC_Security_Settings {
 
 		add_settings_section(
 			'adc_security_hardening_section',
-			'Hardening',
+			'WordPress',
 			null,
-			'adc_security_hardening'
+			'adc_security_hardening',
+			array(
+				'before_section' => '<div id="adc-sec-wordpress" class="adc-section">',
+				'after_section'  => '</div>',
+			)
 		);
 
 		add_settings_field(
@@ -347,7 +353,7 @@ class ADC_Security_Settings {
 			'adc_security_hardening',
 			'adc_security_hardening_section',
 			array(
-				'label_for'   => 'htaccess_rules',
+				'help'        => 'htaccess_rules',
 				'description' => 'Select fixed server rules to apply explicitly. The plugin never accepts custom .htaccess text and never changes these rules automatically.',
 			)
 		);
@@ -368,7 +374,11 @@ class ADC_Security_Settings {
 			'adc_security_vulnerability_feed_section',
 			'Known Vulnerability Feed',
 			array( $this, 'render_vulnerability_feed_section_intro' ),
-			'adc_security_hardening'
+			'adc_security_hardening',
+			array(
+				'before_section' => '<div id="adc-sec-vulnerabilities" class="adc-section">',
+				'after_section'  => '</div>',
+			)
 		);
 
 		add_settings_field(
@@ -387,7 +397,11 @@ class ADC_Security_Settings {
 			'adc_security_headers_section',
 			'Security Headers',
 			null,
-			'adc_security_hardening'
+			'adc_security_hardening',
+			array(
+				'before_section' => '<div id="adc-sec-headers" class="adc-section">',
+				'after_section'  => '</div>',
+			)
 		);
 
 		add_settings_field(
@@ -478,7 +492,11 @@ class ADC_Security_Settings {
             'adc_security_updates_section',
             'Automatic Updates',
             null,
-            'adc_security_hardening'
+            'adc_security_hardening',
+            array(
+                'before_section' => '<div id="adc-sec-updates" class="adc-section">',
+                'after_section'  => '</div>',
+            )
         );
 
         add_settings_field(
@@ -489,6 +507,7 @@ class ADC_Security_Settings {
             'adc_security_updates_section',
             array(
                 'label_for' => 'auto_update_plugins',
+                'help'      => 'auto_updates',
                 'description' => 'Controls automatic updates for ALL plugins on this site, not just ADC Security.',
                 'options' => array(
                     'default' => 'Default (Manual)',
@@ -734,6 +753,7 @@ class ADC_Security_Settings {
 				'adc_security_woo_checkout_section',
 				array(
 					'label_for'   => 'woo_order_window_minutes',
+					'help'        => 'woo_order_limits',
 					'description' => 'Time window used by the two order limits below.',
 					'min'         => 1,
 					'max'         => 1440,
@@ -951,8 +971,9 @@ class ADC_Security_Settings {
 		$options  = get_option( self::OPTION_NAME );
 		$selected = isset( $options[ $args['label_for'] ] ) && is_array( $options[ $args['label_for'] ] ) ? $options[ $args['label_for'] ] : array();
 
-		foreach ( wp_roles()->get_names() as $role_slug => $role_label ) {
-			?>
+		?>
+		<fieldset id="2fa_required_roles"><legend class="screen-reader-text">Require 2FA For</legend>
+		<?php foreach ( wp_roles()->get_names() as $role_slug => $role_label ) : ?>
 			<label class="adc-block-label">
 				<input type="checkbox"
 					name="<?php echo esc_attr( self::OPTION_NAME . '[' . $args['label_for'] . '][]' ); ?>"
@@ -960,9 +981,13 @@ class ADC_Security_Settings {
 					<?php checked( in_array( $role_slug, $selected, true ) ); ?>>
 				<?php echo esc_html( translate_user_role( $role_label ) ); ?>
 			</label>
-			<?php
+		<?php endforeach; ?>
+		</fieldset>
+		<?php
+		if ( class_exists( 'ADC_Security_2fa' ) && ! ADC_Security_2fa::instance()->is_enabled( get_current_user_id() ) ) {
+			echo '<p class="adc-inline-warning"><span class="dashicons dashicons-warning" aria-hidden="true"></span> ' . esc_html__( 'Two-factor authentication is not on for your own account yet. Turn it on above first, so a required role cannot lock you into the setup screen.', 'adc-security' ) . '</p>';
 		}
-		echo '<p class="description">' . wp_kses_post( $args['description'] ) . '</p>';
+		$this->render_field_description( $args );
 	}
 
 
@@ -1038,6 +1063,7 @@ class ADC_Security_Settings {
     public function enqueue_admin_scripts() {
         wp_enqueue_style( 'adc-admin-css', ADC_SECURITY_URL . 'assets/css/adc-admin.css', array(), ADC_SECURITY_VERSION );
         wp_enqueue_script( 'adc-admin-settings', ADC_SECURITY_URL . 'assets/js/adc-admin-settings.js', array( 'jquery' ), ADC_SECURITY_VERSION, true );
+        wp_enqueue_script( 'adc-admin-help', ADC_SECURITY_URL . 'assets/js/adc-admin-help.js', array(), ADC_SECURITY_VERSION, true );
         wp_localize_script( 'adc-admin-settings', 'adcSecurityCsp', array(
             'directives' => ADC_Security_Csp_Policy::get_directives(),
             'defaults'   => ADC_Security_Csp_Policy::get_default_sources(),
@@ -1318,19 +1344,21 @@ class ADC_Security_Settings {
                 </div>
             </div>
 
-            <nav class="nav-tab-wrapper">
-                <a href="?page=adc-security&tab=overview" class="nav-tab <?php echo 'overview' === $active_tab ? 'nav-tab-active' : ''; ?>">Dashboard</a>
-                <a href="?page=adc-security&tab=login" class="nav-tab <?php echo 'login' === $active_tab ? 'nav-tab-active' : ''; ?>">Login Security</a>
-                <a href="?page=adc-security&tab=2fa" class="nav-tab <?php echo '2fa' === $active_tab ? 'nav-tab-active' : ''; ?>">Two-Factor Auth</a>
-                <a href="?page=adc-security&tab=captcha" class="nav-tab <?php echo 'captcha' === $active_tab ? 'nav-tab-active' : ''; ?>">Captcha</a>
+            <hr class="wp-header-end">
+
+            <nav class="nav-tab-wrapper adc-tabs" aria-label="ADC Core Security sections">
+                <a href="?page=adc-security&tab=overview" class="nav-tab <?php echo 'overview' === $active_tab ? 'nav-tab-active' : ''; ?>"<?php echo 'overview' === $active_tab ? ' aria-current="page"' : ''; ?>>Dashboard</a>
+                <a href="?page=adc-security&tab=login" class="nav-tab <?php echo 'login' === $active_tab ? 'nav-tab-active' : ''; ?>"<?php echo 'login' === $active_tab ? ' aria-current="page"' : ''; ?>>Login Security</a>
+                <a href="?page=adc-security&tab=2fa" class="nav-tab <?php echo '2fa' === $active_tab ? 'nav-tab-active' : ''; ?>"<?php echo '2fa' === $active_tab ? ' aria-current="page"' : ''; ?>>Two-Factor Auth</a>
+                <a href="?page=adc-security&tab=captcha" class="nav-tab <?php echo 'captcha' === $active_tab ? 'nav-tab-active' : ''; ?>"<?php echo 'captcha' === $active_tab ? ' aria-current="page"' : ''; ?>>Captcha</a>
                 <?php if ( class_exists( 'WooCommerce' ) ) : ?>
-                    <a href="?page=adc-security&tab=woocommerce" class="nav-tab <?php echo 'woocommerce' === $active_tab ? 'nav-tab-active' : ''; ?>">WooCommerce</a>
+                    <a href="?page=adc-security&tab=woocommerce" class="nav-tab <?php echo 'woocommerce' === $active_tab ? 'nav-tab-active' : ''; ?>"<?php echo 'woocommerce' === $active_tab ? ' aria-current="page"' : ''; ?>>WooCommerce</a>
                 <?php endif; ?>
-                <a href="?page=adc-security&tab=hardening" class="nav-tab <?php echo 'hardening' === $active_tab ? 'nav-tab-active' : ''; ?>">Hardening</a>
+                <a href="?page=adc-security&tab=hardening" class="nav-tab <?php echo 'hardening' === $active_tab ? 'nav-tab-active' : ''; ?>"<?php echo 'hardening' === $active_tab ? ' aria-current="page"' : ''; ?>>Hardening</a>
                 <a href="?page=adc-security&tab=firewall" class="nav-tab <?php echo 'firewall' === $active_tab ? 'nav-tab-active' : ''; ?>"<?php echo 'firewall' === $active_tab ? ' aria-current="page"' : ''; ?>>Firewall</a>
-                <a href="?page=adc-security&tab=activity" class="nav-tab <?php echo 'activity' === $active_tab ? 'nav-tab-active' : ''; ?>">Activity</a>
-                <a href="?page=adc-security&tab=support" class="nav-tab <?php echo 'support' === $active_tab ? 'nav-tab-active' : ''; ?>">System & Support</a>
-                <a href="?page=adc-security&tab=changelog" class="nav-tab <?php echo 'changelog' === $active_tab ? 'nav-tab-active' : ''; ?>">Changelog</a>
+                <a href="?page=adc-security&tab=activity" class="nav-tab <?php echo 'activity' === $active_tab ? 'nav-tab-active' : ''; ?>"<?php echo 'activity' === $active_tab ? ' aria-current="page"' : ''; ?>>Activity</a>
+                <a href="?page=adc-security&tab=support" class="nav-tab <?php echo 'support' === $active_tab ? 'nav-tab-active' : ''; ?>"<?php echo 'support' === $active_tab ? ' aria-current="page"' : ''; ?>>System & Support</a>
+                <a href="?page=adc-security&tab=changelog" class="nav-tab <?php echo 'changelog' === $active_tab ? 'nav-tab-active' : ''; ?>"<?php echo 'changelog' === $active_tab ? ' aria-current="page"' : ''; ?>>Changelog</a>
             </nav>
 
             <?php
@@ -1348,31 +1376,7 @@ class ADC_Security_Settings {
                 <?php if ( class_exists( 'ADC_Security_Dashboard' ) ) : ?>
                     <?php ( new ADC_Security_Dashboard( $this->htaccess, $this->keys ) )->render(); ?>
                 <?php endif; ?>
-                <div class="adc-overview-content">
-                    <h2>Welcome to ADcelerum Core Security</h2>
-                    <p>Originally, this plugin was developed exclusively to provide my clients' websites with essential security features that are missing from WordPress by default. I have now decided to make it public, as I believe these tools can help other users secure their websites more effectively.</p>
-                    <p><strong>This version of the plugin will remain free forever.</strong></p>
-                    <h3>Why choose ADcelerum Core Security?</h3>
-                    <ul>
-                        <li><strong>Lightweight & Fast:</strong> Optimized code with minimal overhead for reliable performance.</li>
-                        <li><strong>Secure & Robust:</strong> Built with security best practices to provide professional-grade protection.</li>
-                        <li><strong>Custom Login URL:</strong> Hide your admin area from automated bot attacks and scanners.</li>
-                        <li><strong>Brute Force Shield:</strong> Automatically detect and block malicious login attempts.</li>
-                        <li><strong>IP Allowlist / Denylist:</strong> Control access by IP address with IPv4, IPv6, and CIDR support.</li>
-                        <li><strong>Admin Login Alerts:</strong> Get notified when an administrator signs in.</li>
-                        <li><strong>Advanced Hardening:</strong> Security Headers (HSTS, CSP), REST API controls, user enumeration prevention, and more.</li>
-                        <li><strong>Privacy-Friendly Captcha:</strong> Math Captcha, Cloudflare Turnstile, and honeypot.</li>
-                        <li><strong>Session Expiration:</strong> Enforce configurable admin cookie lifetime for tighter access control.</li>
-                    </ul>
 
-                    <hr class="adc-section-divider">
-
-                    <div class="adc-contact-cta">
-                        <h3 class="adc-no-top-margin">Do you want a custom plugin made?</h3>
-                        <p>We can help you build custom solutions tailored to your specific needs.</p>
-                        <a href="https://adcelerum.ro/servicii-marketing/contact-agentia-de-publicitate/" target="_blank" class="button button-primary button-large">Contact Us</a>
-                    </div>
-                </div>
             <?php elseif ( 'activity' === $active_tab ) : ?>
                 <?php $this->render_activity_tab(); ?>
             <?php elseif ( 'support' === $active_tab ) : ?>
@@ -1401,13 +1405,36 @@ class ADC_Security_Settings {
                         </div>
                         <div class="adc-debug-export-divider">
                             <h3 class="adc-no-top-margin">Maintenance</h3>
-                            <p>Clear all recorded error and activity logs from the database.</p>
+                            <p>Permanently delete the stored error log. Activity (audit) log entries are not deleted by this action.</p>
                             <form method="post" action="">
                                 <?php wp_nonce_field( 'adc_security_clear_logs', 'adc_security_clear_nonce' ); ?>
                                 <input type="hidden" name="adc_security_action" value="clear_logs">
-                                <button type="submit" class="button button-link-delete" onclick="return confirm('Are you sure you want to clear all logs?');">Clear Error Logs</button>
+                                <button type="submit" class="button button-link-delete" onclick="return confirm('This permanently deletes the stored error log. Activity (audit) log entries are not deleted. Continue?');">Clear error log</button>
                             </form>
                         </div>
+                    </div>
+                </div>
+                <div class="adc-overview-content">
+                    <h3>About ADcelerum Core Security</h3>
+                    <p>Originally, this plugin was developed exclusively to provide my clients' websites with essential security features that are missing from WordPress by default. I have now decided to make it public, as I believe these tools can help other users secure their websites more effectively.</p>
+                    <p><strong>This version of the plugin will remain free forever.</strong></p>
+                    <h3>Why choose ADcelerum Core Security?</h3>
+                    <ul>
+                        <li><strong>Lightweight & Fast:</strong> Optimized code with minimal overhead for reliable performance.</li>
+                        <li><strong>Secure & Robust:</strong> Built with security best practices to provide professional-grade protection.</li>
+                        <li><strong>Custom Login URL:</strong> Hide your admin area from automated bot attacks and scanners.</li>
+                        <li><strong>Brute Force Shield:</strong> Automatically detect and block malicious login attempts.</li>
+                        <li><strong>IP Allowlist / Denylist:</strong> Control access by IP address with IPv4, IPv6, and CIDR support.</li>
+                        <li><strong>Admin Login Alerts:</strong> Get notified when an administrator signs in.</li>
+                        <li><strong>Advanced Hardening:</strong> Security Headers (HSTS, CSP), REST API controls, user enumeration prevention, and more.</li>
+                        <li><strong>Privacy-Friendly Captcha:</strong> Math Captcha, Cloudflare Turnstile, and honeypot.</li>
+                        <li><strong>Session Expiration:</strong> Enforce configurable admin cookie lifetime for tighter access control.</li>
+                    </ul>
+                    <hr class="adc-section-divider">
+                    <div class="adc-contact-cta">
+                        <h3 class="adc-no-top-margin">Do you want a custom plugin made?</h3>
+                        <p>We can help you build custom solutions tailored to your specific needs.</p>
+                        <a href="https://adcelerum.ro/servicii-marketing/contact-agentia-de-publicitate/" target="_blank" rel="noopener noreferrer" class="button button-primary button-large">Contact Us</a>
                     </div>
                 </div>
             <?php elseif ( 'changelog' === $active_tab ) : ?>
@@ -1416,16 +1443,7 @@ class ADC_Security_Settings {
                     $changelog_file = ADC_SECURITY_DIR . 'CHANGELOG.md';
                     if ( file_exists( $changelog_file ) ) {
                         $content = file_get_contents( $changelog_file );
-                        // Basic Markdown parsing for display
-                        $content = preg_replace( '/^##\s+(.+)$/m', '<h2>$1</h2>', $content );
-                        $content = preg_replace( '/^###\s+(.+)$/m', '<h3>$1</h3>', $content );
-                        $content = preg_replace( '/^-\s+(.+)$/m', '<li>$1</li>', $content );
-                        // Wrap lists
-                        $content = preg_replace( '/(<li>.+<\/li>)/s', '<ul>$1</ul>', $content );
-                        // Fix consecutive lists
-                        $content = str_replace( '</ul><ul>', '', $content );
-                        
-                        echo wp_kses_post( nl2br( $content ) );
+                        echo $this->render_changelog( $content );
                     } else {
                         echo '<p>Changelog file not found.</p>'; 
                     }
@@ -1440,10 +1458,11 @@ class ADC_Security_Settings {
 				// Action panels have their own forms and are not saved by the button below,
 				// so they sit above the settings form and Save stays the last thing on the page.
 				if ( 'hardening' === $active_tab ) {
+					$this->render_hardening_jump_nav();
 					// The scanner panel also holds the blocked-sources list; both appear only when CSP is on.
 					$this->csp_admin->render_csp_scanner_panel();
 					?>
-					<details class="adc-tools">
+					<details class="adc-tools" id="adc-sec-tools">
 						<summary><strong><?php esc_html_e( 'Server tools: .htaccess and security keys', 'adc-security' ); ?></strong></summary>
 						<?php
 						$this->render_htaccess_actions();
@@ -1454,7 +1473,12 @@ class ADC_Security_Settings {
 				} elseif ( 'login' === $active_tab ) {
 					$this->render_locked_ips_table();
 				} elseif ( '2fa' === $active_tab && class_exists( 'ADC_Security_2fa' ) ) {
-					ADC_Security_2fa::instance()->render_enrollment_panel( get_current_user_id() );
+					?>
+					<div class="adc-admin-panel adc-2fa-panel">
+						<h2 class="adc-no-top-margin"><?php esc_html_e( 'Your account', 'adc-security' ); ?> <?php ADC_Security_Help::render_button( '2fa_setup' ); ?></h2>
+						<?php ADC_Security_2fa::instance()->render_enrollment_panel( get_current_user_id() ); ?>
+					</div>
+					<?php
 				}
 				?>
                 <form action="options.php" method="post">
@@ -1479,6 +1503,94 @@ class ADC_Security_Settings {
             <?php endif; ?>
 		</div>
 		<?php
+	}
+
+	/**
+	 * In-page links to the Hardening tab's sections.
+	 */
+	private function render_hardening_jump_nav() {
+		$links = array(
+			'adc-sec-wordpress'       => __( 'WordPress', 'adc-security' ),
+			'adc-sec-vulnerabilities' => __( 'Vulnerability feed', 'adc-security' ),
+			'adc-sec-headers'         => __( 'Headers & CSP', 'adc-security' ),
+			'adc-sec-updates'         => __( 'Automatic updates', 'adc-security' ),
+			'adc-sec-tools'           => __( 'Server tools', 'adc-security' ),
+		);
+		?>
+		<nav class="adc-jump" aria-label="<?php esc_attr_e( 'On this page', 'adc-security' ); ?>">
+			<span class="adc-jump-label"><?php esc_html_e( 'On this page:', 'adc-security' ); ?></span>
+			<?php foreach ( $links as $anchor => $label ) : ?>
+				<a href="#<?php echo esc_attr( $anchor ); ?>"><?php echo esc_html( $label ); ?></a>
+			<?php endforeach; ?>
+		</nav>
+		<?php
+	}
+
+	/**
+	 * Safely render the supported Markdown subset used by the changelog.
+	 *
+	 * @param string $content Changelog contents.
+	 * @return string
+	 */
+	private function render_changelog( $content ) {
+		$lines = explode( "\n", esc_html( $content ) );
+		$html  = '';
+		$paragraph = array();
+		$in_list = false;
+		$flush_paragraph = function () use ( &$paragraph, &$html ) {
+			if ( $paragraph ) {
+				$html .= '<p>' . implode( ' ', $paragraph ) . '</p>';
+				$paragraph = array();
+			}
+		};
+		$close_list = function () use ( &$in_list, &$html ) {
+			if ( $in_list ) {
+				$html .= '</ul>';
+				$in_list = false;
+			}
+		};
+		foreach ( $lines as $line ) {
+			$trimmed = trim( $line );
+			if ( '' === $trimmed ) {
+				$flush_paragraph();
+				$close_list();
+				continue;
+			}
+			if ( preg_match( '/^(#{1,3})\\s+(.+)$/', $trimmed, $match ) ) {
+				$flush_paragraph();
+				$close_list();
+				$level = strlen( $match[1] ) + 1;
+				$html .= '<h' . $level . '>' . $this->render_changelog_inline( $match[2] ) . '</h' . $level . '>';
+			} elseif ( preg_match( '/^[-*]\\s+(.+)$/', $trimmed, $match ) ) {
+				$flush_paragraph();
+				if ( ! $in_list ) {
+					$html .= '<ul>';
+					$in_list = true;
+				}
+				$html .= '<li>' . $this->render_changelog_inline( $match[1] ) . '</li>';
+			} else {
+				$close_list();
+				$paragraph[] = $this->render_changelog_inline( $trimmed );
+			}
+		}
+		$flush_paragraph();
+		$close_list();
+		return wp_kses_post( $html );
+	}
+
+	/**
+	 * Render inline changelog formatting after escaping the source text.
+	 *
+	 * @param string $text Escaped source line.
+	 * @return string
+	 */
+	private function render_changelog_inline( $text ) {
+		$text = preg_replace( '/\\*\\*(.+?)\\*\\*/', '<strong>$1</strong>', $text );
+		$text = preg_replace( '/`([^`]+)`/', '<code>$1</code>', $text );
+		return preg_replace_callback( '/\\[([^\\]]+)\\]\\((https?:[^\\s)]+)\\)/', function ( $match ) {
+			$url = esc_url( html_entity_decode( $match[2], ENT_QUOTES, 'UTF-8' ), array( 'http', 'https' ) );
+			return $url ? '<a href="' . esc_url( $url, array( 'http', 'https' ) ) . '">' . $match[1] . '</a>' : $match[1];
+		}, $text );
 	}
 
 	/**
@@ -1731,6 +1843,7 @@ class ADC_Security_Settings {
 		$selected = isset( $options['htaccess_rules'] ) && is_array( $options['htaccess_rules'] ) ? $options['htaccess_rules'] : array();
 		$selected = array_map( 'sanitize_key', array_filter( $selected, 'is_string' ) );
 		?>
+		<span id="adc-htaccess-rules"></span>
 		<input type="hidden" name="<?php echo esc_attr( self::OPTION_NAME . '[htaccess_rules][]' ); ?>" value="">
 		<?php foreach ( ADC_Security_Htaccess::get_rule_definitions() as $key => $definition ) : ?>
 			<label class="adc-checkbox-row">
@@ -1739,7 +1852,7 @@ class ADC_Security_Settings {
 				<br><span class="description adc-checkbox-description"><?php echo esc_html( $definition['description'] ); ?></span>
 			</label>
 		<?php endforeach; ?>
-		<p class="description"><?php echo wp_kses_post( $args['description'] ); ?> Rules are saved first; they are not active until you explicitly apply them in Server tools above.</p>
+		<?php $this->render_field_description( $args, $args['description'] . ' Rules are saved first; they are not active until you explicitly apply them in Server tools above.' ); ?>
 		<?php
 	}
 
@@ -1821,17 +1934,17 @@ class ADC_Security_Settings {
 
 			<div class="adc-advanced-part adc-field-referrer_policy">
 				<p class="adc-block-label"><strong><label for="referrer_policy_value">Referrer-Policy value</label></strong></p>
-				<?php $this->render_referrer_policy_field( array( 'description' => 'How much of the page address is sent to other sites when visitors follow a link.' ) ); ?>
+				<?php $this->render_referrer_policy_field( array( 'help' => 'referrer_policy', 'description' => 'How much of the page address is sent to other sites when visitors follow a link.' ) ); ?>
 			</div>
 
 			<div class="adc-advanced-part adc-field-permissions_policy">
 				<p class="adc-block-label"><strong>Permissions-Policy</strong></p>
-				<?php $this->render_permissions_policy_field( array( 'description' => 'Controls which browser features (camera, microphone, location, payment, USB) this site and embedded content may use.' ) ); ?>
+				<?php $this->render_permissions_policy_field( array( 'help' => 'permissions_policy', 'description' => 'Controls which browser features (camera, microphone, location, payment, USB) this site and embedded content may use.' ) ); ?>
 			</div>
 
 			<div class="adc-advanced-part adc-field-hsts">
 				<p class="adc-block-label"><strong>Strict-Transport-Security</strong></p>
-				<?php $this->render_hsts_field( array( 'description' => 'Tells browsers to use HTTPS for this site. Sent only when the request is already HTTPS.' ) ); ?>
+				<?php $this->render_hsts_field( array( 'help' => 'hsts', 'description' => 'Tells browsers to use HTTPS for this site. Sent only when the request is already HTTPS.' ) ); ?>
 			</div>
 		</details>
 		<?php
@@ -1862,7 +1975,7 @@ class ADC_Security_Settings {
 				<option value="<?php echo esc_attr( $token ); ?>" <?php selected( $value, $token ); ?>><?php echo esc_html( $text ); ?></option>
 			<?php endforeach; ?>
 		</select>
-		<p class="description"><?php echo wp_kses_post( $args['description'] ); ?></p>
+		<?php $this->render_field_description( $args ); ?>
 		<?php
 	}
 
@@ -1894,7 +2007,7 @@ class ADC_Security_Settings {
 				<p class="description">One entry per line or separated by commas. <code>feature=()</code> blocks the feature, <code>feature=(self)</code> allows this site, <code>feature=*</code> allows everywhere. Example: <code>fullscreen=(self), geolocation=(self "https://maps.example.com")</code>. Invalid entries are dropped with a message on save.</p>
 			</div>
 		</fieldset>
-		<p class="description"><?php echo wp_kses_post( $args['description'] ); ?></p>
+		<?php $this->render_field_description( $args ); ?>
 		<?php
 	}
 
@@ -1925,7 +2038,7 @@ class ADC_Security_Settings {
 			<strong>Preload</strong>
 			<br><span class="description adc-checkbox-description adc-warning-text">Only enable this if every subdomain will serve HTTPS permanently. Preload is hard to undo: removing a domain from browser preload lists takes months and needs a removal request at hstspreload.org. Preload is sent only together with Include subdomains.</span>
 		</label>
-		<p class="description"><?php echo wp_kses_post( $args['description'] ); ?></p>
+		<?php $this->render_field_description( $args ); ?>
 		<?php
 	}
 
@@ -1948,7 +2061,7 @@ class ADC_Security_Settings {
 				<br><span class="description adc-checkbox-description"><?php echo esc_html( $definition['description'] ); ?></span>
 			</label>
 		<?php endforeach; ?>
-		<p class="description"><?php echo wp_kses_post( $args['description'] ); ?></p>
+		<?php $this->render_field_description( $args ); ?>
 		<?php
 	}
 
@@ -2037,8 +2150,8 @@ class ADC_Security_Settings {
 		$result = isset( $_GET['keys_result'] ) ? sanitize_key( wp_unslash( $_GET['keys_result'] ) ) : '';
 		$error  = isset( $_GET['keys_error'] ) ? sanitize_key( wp_unslash( $_GET['keys_error'] ) ) : '';
 		?>
-		<div class="adc-keys-controls adc-admin-panel">
-			<h2>Security Keys</h2>
+		<div class="adc-keys-controls adc-admin-panel" id="adc-security-keys">
+			<h2>Security Keys <?php ADC_Security_Help::render_button( 'security_keys' ); ?></h2>
 			<?php if ( 'regenerated' === $result ) : ?>
 				<div class="notice notice-success inline"><p>ADC Security: new authentication keys were fetched from WordPress.org and applied. All logged-in sessions, including yours, were invalidated.</p></div>
 			<?php elseif ( 'restored' === $result ) : ?>
@@ -2101,6 +2214,30 @@ class ADC_Security_Settings {
 	}
 
 	/**
+	 * Echo a field's description followed by its "Explain" button.
+	 *
+	 * The help topic is $args['help'] when given, otherwise the option key in
+	 * $args['label_for']; fields without a topic get the description only.
+	 *
+	 * @param array       $args        Field arguments.
+	 * @param string|null $description Description override (already safe HTML), or null for $args['description'].
+	 */
+	private function render_field_description( $args, $description = null ) {
+		if ( null === $description ) {
+			$description = isset( $args['description'] ) ? $args['description'] : '';
+		}
+
+		$topic  = isset( $args['help'] ) ? $args['help'] : ( isset( $args['label_for'] ) ? $args['label_for'] : '' );
+		$button = '' !== $topic && class_exists( 'ADC_Security_Help' ) ? ADC_Security_Help::button( $topic ) : '';
+		if ( '' === $description && '' === $button ) {
+			return;
+		}
+
+		$id = isset( $args['label_for'] ) ? ' id="' . esc_attr( $args['label_for'] . '-description' ) . '"' : '';
+		echo '<p class="description"' . $id . '>' . wp_kses_post( $description ) . ' ' . $button . '</p>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- $id is escaped, $button is built by ADC_Security_Help::button().
+	}
+
+	/**
 	 * Render text field.
 	 * 
 	 * @param array $args Field arguments.
@@ -2109,8 +2246,14 @@ class ADC_Security_Settings {
 		$options = get_option( self::OPTION_NAME );
 		$value   = isset( $options[ $args['label_for'] ] ) ? $options[ $args['label_for'] ] : '';
 		?>
-		<input type="text" name="<?php echo esc_attr( self::OPTION_NAME . '[' . $args['label_for'] . ']' ); ?>" value="<?php echo esc_attr( $value ); ?>">
-		<p class="description"><?php echo wp_kses_post( $args['description'] ); ?></p>
+		<?php if ( ! empty( $args['prefix'] ) ) : ?>
+			<span class="adc-input-prefixed"><span class="adc-input-prefix" aria-hidden="true"><?php echo esc_html( $args['prefix'] ); ?></span>
+		<?php endif; ?>
+		<input type="text" id="<?php echo esc_attr( $args['label_for'] ); ?>" name="<?php echo esc_attr( self::OPTION_NAME . '[' . $args['label_for'] . ']' ); ?>" value="<?php echo esc_attr( $value ); ?>"<?php echo ! empty( $args['description'] ) ? ' aria-describedby="' . esc_attr( $args['label_for'] . '-description' ) . '"' : ''; ?>>
+		<?php if ( ! empty( $args['prefix'] ) ) : ?>
+			</span>
+		<?php endif; ?>
+		<?php $this->render_field_description( $args ); ?>
 		<?php
 	}
 
@@ -2124,8 +2267,8 @@ class ADC_Security_Settings {
 		$checked = isset( $options[ $args['label_for'] ] ) ? checked( $options[ $args['label_for'] ], 1, false ) : '';
 		?>
         <input type="hidden" name="<?php echo esc_attr( self::OPTION_NAME . '[' . $args['label_for'] . ']' ); ?>" value="0">
-		<input type="checkbox" name="<?php echo esc_attr( self::OPTION_NAME . '[' . $args['label_for'] . ']' ); ?>" value="1" <?php echo $checked; ?>>
-		<p class="description"><?php echo wp_kses_post( $args['description'] ); ?></p>
+		<input type="checkbox" id="<?php echo esc_attr( $args['label_for'] ); ?>" name="<?php echo esc_attr( self::OPTION_NAME . '[' . $args['label_for'] . ']' ); ?>" value="1" <?php echo $checked; ?><?php echo ! empty( $args['description'] ) ? ' aria-describedby="' . esc_attr( $args['label_for'] . '-description' ) . '"' : ''; ?>>
+		<?php $this->render_field_description( $args ); ?>
 		<?php
 	}
 
@@ -2137,11 +2280,16 @@ class ADC_Security_Settings {
     public function render_number_field( $args ) {
         $options = get_option( self::OPTION_NAME );
         $value   = isset( $options[ $args['label_for'] ] ) ? $options[ $args['label_for'] ] : '';
-        $min     = isset( $args['min'] ) ? 'min="' . (int) $args['min'] . '"' : '';
-        $max     = isset( $args['max'] ) ? 'max="' . (int) $args['max'] . '"' : '';
+        $min         = isset( $args['min'] ) ? 'min="' . (int) $args['min'] . '"' : '';
+        $max         = isset( $args['max'] ) ? 'max="' . (int) $args['max'] . '"' : '';
+        $placeholder = isset( $args['default'] ) && '' === $value ? 'placeholder="' . esc_attr( $args['default'] ) . '"' : '';
+        $description = isset( $args['description'] ) ? $args['description'] : '';
+        if ( isset( $args['default'] ) ) {
+            $description .= ' Default: ' . esc_html( $args['default'] ) . '.';
+        }
         ?>
-        <input type="number" name="<?php echo esc_attr( self::OPTION_NAME . '[' . $args['label_for'] . ']' ); ?>" value="<?php echo esc_attr( $value ); ?>" <?php echo $min; ?> <?php echo $max; ?>>
-        <p class="description"><?php echo wp_kses_post( $args['description'] ); ?></p>
+        <input type="number" id="<?php echo esc_attr( $args['label_for'] ); ?>" name="<?php echo esc_attr( self::OPTION_NAME . '[' . $args['label_for'] . ']' ); ?>" value="<?php echo esc_attr( $value ); ?>" <?php echo $min; ?> <?php echo $max; ?> <?php echo $placeholder; ?><?php echo '' !== $description ? ' aria-describedby="' . esc_attr( $args['label_for'] . '-description' ) . '"' : ''; ?>>
+        <?php $this->render_field_description( $args, $description ); ?>
         <?php
     }
 
@@ -2154,8 +2302,8 @@ class ADC_Security_Settings {
         $options = get_option( self::OPTION_NAME );
         $value   = isset( $options[ $args['label_for'] ] ) ? $options[ $args['label_for'] ] : '';
         ?>
-        <textarea name="<?php echo esc_attr( self::OPTION_NAME . '[' . $args['label_for'] . ']' ); ?>" rows="6" cols="50" class="large-text code"><?php echo esc_textarea( $value ); ?></textarea>
-        <p class="description"><?php echo wp_kses_post( $args['description'] ); ?></p>
+        <textarea id="<?php echo esc_attr( $args['label_for'] ); ?>" name="<?php echo esc_attr( self::OPTION_NAME . '[' . $args['label_for'] . ']' ); ?>" rows="6" cols="50" class="large-text code"<?php echo ! empty( $args['description'] ) ? ' aria-describedby="' . esc_attr( $args['label_for'] . '-description' ) . '"' : ''; ?>><?php echo esc_textarea( $value ); ?></textarea>
+        <?php $this->render_field_description( $args ); ?>
         <?php
     }
 
@@ -2168,12 +2316,12 @@ class ADC_Security_Settings {
         $options = get_option( self::OPTION_NAME );
         $value   = isset( $options[ $args['label_for'] ] ) ? $options[ $args['label_for'] ] : '';
         ?>
-        <select name="<?php echo esc_attr( self::OPTION_NAME . '[' . $args['label_for'] . ']' ); ?>">
+        <select id="<?php echo esc_attr( $args['label_for'] ); ?>" name="<?php echo esc_attr( self::OPTION_NAME . '[' . $args['label_for'] . ']' ); ?>"<?php echo ! empty( $args['description'] ) ? ' aria-describedby="' . esc_attr( $args['label_for'] . '-description' ) . '"' : ''; ?>>
             <?php foreach ( $args['options'] as $key => $label ) : ?>
                 <option value="<?php echo esc_attr( $key ); ?>" <?php selected( $value, $key ); ?>><?php echo esc_html( $label ); ?></option>
             <?php endforeach; ?>
         </select>
-        <p class="description"><?php echo wp_kses_post( $args['description'] ); ?></p>
+        <?php $this->render_field_description( $args ); ?>
         <?php
     }
 

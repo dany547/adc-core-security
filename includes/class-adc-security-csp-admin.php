@@ -184,7 +184,7 @@ class ADC_Security_Csp_Admin {
 				<p class="description">No Content-Security-Policy header is sent right now.</p>
 			<?php endif; ?>
 		</div>
-		<p class="description"><?php echo wp_kses_post( $args['description'] ); ?></p>
+		<p class="description"><?php echo wp_kses_post( $args['description'] ); ?> <?php ADC_Security_Help::render_button( 'csp' ); ?></p>
 		<?php
 	}
 
@@ -507,11 +507,6 @@ class ADC_Security_Csp_Admin {
 		$mode    = ADC_Security_Hardening::get_csp_mode( $options );
 
 		if ( 'off' === $mode ) {
-			?>
-			<div class="adc-admin-panel adc-csp-scanner-off">
-				<p>Turn on Content-Security-Policy (Standard mode) and save; the site scanner appears here.</p>
-			</div>
-			<?php
 			return;
 		}
 

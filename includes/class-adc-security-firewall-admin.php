@@ -230,7 +230,7 @@ class ADC_Security_Firewall_Admin {
 			</details>
 		</div>
 		<div class="adc-admin-panel adc-fw">
-			<h2 class="adc-no-top-margin">Firewall rules</h2>
+			<h2 class="adc-no-top-margin">Firewall rules <?php ADC_Security_Help::render_button( 'firewall' ); ?></h2>
 			<p>These rules block specific, known attacks on WordPress before the site's own code runs. Each rule matches only attack-shaped requests, so normal visitors, editors and admins are not affected.</p>
 
 			<form method="post" action="<?php echo $action_url; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- esc_url() above. ?>" class="adc-fw-form" data-adc-confirm-block="<?php echo esc_attr__( 'Switch to Block? Matching requests will now be stopped. Make sure the Recent matches list shows only real attacks.', 'adc-security' ); ?>">
@@ -438,7 +438,7 @@ class ADC_Security_Firewall_Admin {
 
 			<h3>What protects your site</h3>
 			<div class="adc-fw-table-wrap">
-				<table class="widefat striped adc-fw-table">
+				<table class="widefat striped adc-fw-table adc-fw-stack">
 					<thead>
 						<tr>
 							<th scope="col">Protection</th>
@@ -450,10 +450,10 @@ class ADC_Security_Firewall_Admin {
 					<tbody>
 						<?php foreach ( $protections as $item ) : ?>
 							<tr>
-								<td><strong><?php echo esc_html( $item['label'] ); ?></strong></td>
-								<td><span class="adc-fw-badge <?php echo esc_attr( $item['class'] ); ?>"><?php echo esc_html( $item['badge'] ); ?></span></td>
-								<td><?php echo esc_html( $item['detail'] ); ?></td>
-								<td><a href="<?php echo esc_url( self::tab_url( $item['tab'] ) ); ?>"><?php echo esc_html( self::tab_label( $item['tab'] ) ); ?></a></td>
+								<td class="adc-fw-cell-title"><strong><?php echo esc_html( $item['label'] ); ?></strong></td>
+								<td data-label="Status"><span class="adc-fw-badge <?php echo esc_attr( $item['class'] ); ?>"><?php echo esc_html( $item['badge'] ); ?></span></td>
+								<td data-label="Details"><?php echo esc_html( $item['detail'] ); ?></td>
+								<td data-label="Change it in"><a href="<?php echo esc_url( self::tab_url( $item['tab'] ) ); ?>"><?php echo esc_html( self::tab_label( $item['tab'] ) ); ?></a></td>
 							</tr>
 						<?php endforeach; ?>
 					</tbody>
@@ -501,8 +501,11 @@ class ADC_Security_Firewall_Admin {
 		$generic = self::is_generic_rule( reset( $group_rules ) );
 		?>
 		<h3 id="<?php echo esc_attr( $id ); ?>"><?php echo esc_html( $heading ); ?></h3>
+		<?php if ( ! $generic ) : ?>
+			<p class="description"><?php esc_html_e( 'Temporary shields for published WordPress security problems.', 'adc-security' ); ?> <?php ADC_Security_Help::render_button( 'virtual_patching' ); ?></p>
+		<?php endif; ?>
 		<div class="adc-fw-table-wrap">
-			<table class="widefat striped adc-fw-table" aria-labelledby="<?php echo esc_attr( $id ); ?>">
+			<table class="widefat striped adc-fw-table adc-fw-stack" aria-labelledby="<?php echo esc_attr( $id ); ?>">
 				<thead>
 					<tr>
 						<th scope="col">Rule</th>
@@ -530,7 +533,7 @@ class ADC_Security_Firewall_Admin {
 						$block_cnt = isset( $counts[ $rule_id ] ) ? (int) $counts[ $rule_id ] : 0;
 						?>
 						<tr>
-							<td>
+							<td class="adc-fw-cell-title">
 								<strong><?php echo esc_html( $title ); ?></strong>
 								<?php if ( ! empty( $rule['cve'] ) ) : ?>
 									<br>
@@ -544,19 +547,20 @@ class ADC_Security_Firewall_Admin {
 									<p class="description adc-fw-summary-text"><?php echo esc_html( $rule['summary'] ); ?></p>
 								<?php endif; ?>
 							</td>
-							<td><?php echo self::severity_badge( isset( $rule['severity'] ) ? $rule['severity'] : 'medium' ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- built from escaped parts. ?></td>
-							<td><?php echo esc_html( $affected ); ?></td>
-							<td><?php echo esc_html( $fixed ); ?></td>
-							<td>
+							<td data-label="Severity"><?php echo self::severity_badge( isset( $rule['severity'] ) ? $rule['severity'] : 'medium' ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- built from escaped parts. ?></td>
+							<td data-label="Affects"><?php echo esc_html( $affected ); ?></td>
+							<td data-label="Fixed in"><?php echo $fixed; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- built from escaped versions. ?></td>
+							<td data-label="Status">
 								<?php echo self::status_badge( $state ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- built from escaped parts. ?>
 								<?php if ( '' !== $reason ) : ?>
 									<br><span class="description"><?php echo esc_html( $reason ); ?></span>
 								<?php endif; ?>
 								<?php if ( $forced ) : ?>
 									<br><span class="description">Log only (forced: visitor IP not reliable)</span>
+									<?php ADC_Security_Help::render_button( 'firewall_ip_unreliable' ); ?>
 								<?php endif; ?>
 							</td>
-							<td>
+							<td data-label="Choice">
 								<label class="screen-reader-text" for="<?php echo esc_attr( $select_id ); ?>">Choice for <?php echo esc_html( $title ); ?></label>
 								<select id="<?php echo esc_attr( $select_id ); ?>" name="rules[<?php echo esc_attr( $rule_id ); ?>]" <?php disabled( 'not_needed', $state ); ?>>
 									<option value="off" <?php selected( 'off', $choice ); ?>>Off</option>
@@ -564,7 +568,7 @@ class ADC_Security_Firewall_Admin {
 									<option value="monitor" <?php selected( 'monitor', $choice ); ?>>Log only</option>
 								</select>
 							</td>
-							<td><?php echo esc_html( number_format_i18n( $block_cnt ) ); ?></td>
+							<td data-label="Blocks (7 days)"><?php echo esc_html( number_format_i18n( $block_cnt ) ); ?></td>
 						</tr>
 					<?php endforeach; ?>
 				</tbody>
@@ -672,9 +676,15 @@ class ADC_Security_Firewall_Admin {
 		}
 		$parts = array();
 		foreach ( $fixed as $branch => $version ) {
-			$parts[] = $branch . ' ' . $version;
+			$parts[] = esc_html( $branch . ' ' . $version );
 		}
-		return implode( ', ', $parts );
+		$visible = array_slice( $parts, 0, 3 );
+		$output  = implode( ', ', $visible );
+		$remaining = array_slice( $parts, 3 );
+		if ( ! empty( $remaining ) ) {
+			$output .= ' <details><summary>+' . count( $remaining ) . ' more</summary>' . implode( ', ', $remaining ) . '</details>';
+		}
+		return $output;
 	}
 
 	/**

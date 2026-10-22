@@ -303,6 +303,7 @@ class ADC_Security_Core {
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-updater.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-logger.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-score.php';
+		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-php-status.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-cron-health.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-install.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-events.php';
@@ -324,6 +325,7 @@ class ADC_Security_Core {
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-users-columns.php';
 
 		if ( is_admin() ) {
+			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-help.php';
 			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-dashboard.php';
 			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-events-table.php';
 		}

@@ -122,3 +122,10 @@ foreach ( $grade_map as $score => $expected_grade ) {
 }
 
 fwrite( STDOUT, "Security score tests passed.\n" );
+
+// PHP version check: only counts when the caller knows the answer.
+$php_unknown = ADC_Security_Score::calculate( $full_options, array( 'managed' => true ), array( 'has_backup' => true ), array( 'https' => true, 'default_admin_user' => false, 'admins_without_2fa' => 0 ) );
+$php_old     = ADC_Security_Score::calculate( $full_options, array( 'managed' => true ), array( 'has_backup' => true ), array( 'https' => true, 'default_admin_user' => false, 'admins_without_2fa' => 0, 'php_needs_upgrade' => true ) );
+if ( $php_old['score'] >= $php_unknown['score'] ) {
+	$fail( 'An unpatched PHP version should lower the score.' );
+}

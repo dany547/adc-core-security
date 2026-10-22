@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.14.0] - 2026-10-22
+### Added
+- **PHP version check** for the core PHP flaws CVE-2026-109618 and CVE-2026-109619 (remote code execution without logging in, PHP 5.4 to 8.5.11; fixed in 8.2.35, 8.3.36, 8.4.27 and 8.5.12). The dashboard warns when the running PHP is older than the fix or end of life, and the security score gets a "PHP version includes the fixes" check. These flaws sit in PHP itself, before WordPress loads, so a plugin cannot patch them: the only real fix is a PHP upgrade from your host. Hosts that backport fixes keep the old version number, so the warning tells you to confirm with them.
+- **Admin notice for an unpatched PHP**: administrators see a red notice on every admin screen until the PHP version is fixed, with a "Remind me in a week" link per user.
+- **Dashboard shows risky PHP settings**: command functions (`exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`) not in `disable_functions`, and `allow_url_include` when on. Information only; they do not change the score because some hosts and plugins need them.
+- **Limit request size to 128 MB** (optional `.htaccess` rule, Apache and LiteSpeed). Oversized request bodies are rejected before PHP runs, which narrows the out-of-memory trigger of the flaws above. Defence in depth only; off until you select and apply it.
+
+### Changed
+- **Admin redesign**: a calmer, more native look for the dashboard, Settings, Hardening, Firewall and Activity screens (new `DESIGN.md` records the design rules), plain-language event names in the Activity log, and **Explain** buttons that open a short "what it does, when to turn it on, what can break" dialog for each setting (these need JavaScript and stay hidden without it).
+
 ## [1.13.6] - 2026-10-15
 ### Changed
 - Internal clean-up with no visible change: removed the old virtual patch class, which had done nothing since 1.13.0 except forward to the firewall. The matchers now exist in one place only, and their tests moved with them.

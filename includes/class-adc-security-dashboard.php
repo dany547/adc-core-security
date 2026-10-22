@@ -51,6 +51,10 @@ class ADC_Security_Dashboard {
 			'admins_without_2fa' => $admins_without_2fa,
 		);
 
+		if ( class_exists( 'ADC_Security_Php_Status' ) && ADC_Security_Php_Status::STATE_UNKNOWN !== ADC_Security_Php_Status::assess( PHP_VERSION )['state'] ) {
+			$score_extra['php_needs_upgrade'] = ADC_Security_Php_Status::needs_upgrade( PHP_VERSION );
+		}
+
 		if ( class_exists( 'WooCommerce' ) ) {
 			$score_extra['woocommerce_active'] = true;
 		}
@@ -70,8 +74,9 @@ class ADC_Security_Dashboard {
 
 		$score = ADC_Security_Score::calculate( $options, $htaccess_status, $keys_status, $score_extra );
 
+		$this->render_overview( $score );
+
 		echo '<div class="adc-dashboard-grid">';
-		$this->render_score_card( $score );
 		$this->render_login_card();
 		$this->render_users_card( $has_default_admin, $admins_without_2fa );
 		$this->render_system_card( $htaccess_status, $keys_status );
@@ -82,34 +87,205 @@ class ADC_Security_Dashboard {
 	}
 
 	/**
-	 * Card 1: security score & checklist.
+	 * Per-check presentation: the action phrased as a step, the field to
+	 * scroll to on the target tab, and the help topic behind "Explain".
+	 *
+	 * @return array<string,array> Check id => array( action label, field id, help topic ).
+	 */
+	private function check_steps() {
+		return array(
+			'custom_login_slug'        => array( __( 'Move the login page to a private address', 'adc-security' ), 'custom_login_slug', 'custom_login_slug' ),
+			'brute_force_protection'   => array( __( 'Turn on brute-force protection', 'adc-security' ), 'brute_force_protection', 'brute_force_protection' ),
+			'disable_xmlrpc'           => array( __( 'Disable XML-RPC', 'adc-security' ), 'disable_xmlrpc', 'disable_xmlrpc' ),
+			'disable_file_editor'      => array( __( 'Disable the built-in file editor', 'adc-security' ), 'disable_file_editor', 'disable_file_editor' ),
+			'prevent_user_enumeration' => array( __( 'Hide usernames from the public', 'adc-security' ), 'prevent_user_enumeration', 'prevent_user_enumeration' ),
+			'security_headers'         => array( __( 'Turn on security headers', 'adc-security' ), 'security_headers', 'security_headers' ),
+			'hsts'                     => array( __( 'Force HTTPS in browsers (HSTS)', 'adc-security' ), 'security_headers', 'hsts' ),
+			'captcha'                  => array( __( 'Add a captcha to the login form', 'adc-security' ), 'captcha_type', 'captcha_type' ),
+			'htaccess_rules'           => array( __( 'Apply the server rules', 'adc-security' ), 'adc-htaccess-rules', 'htaccess_rules' ),
+			'keys_rotated'             => array( __( 'Rotate the security keys once', 'adc-security' ), 'adc-security-keys', 'security_keys' ),
+			'https'                    => array( __( 'Serve the site over HTTPS', 'adc-security' ), '', 'https' ),
+			'no_default_admin'         => array( __( 'Replace the "admin" username', 'adc-security' ), '', 'alert_admin_username' ),
+			'disable_pingbacks'        => array( __( 'Turn off pingbacks', 'adc-security' ), 'disable_pingbacks', 'disable_pingbacks' ),
+			'admin_session_expiration' => array( __( 'Limit how long admins stay logged in', 'adc-security' ), 'admin_session_expiration_enabled', 'admin_session_expiration_enabled' ),
+			'admins_2fa'               => array( __( 'Turn on 2FA for every administrator', 'adc-security' ), '', '2fa_setup' ),
+			'integrity_clean'          => array( __( 'Review the file integrity findings', 'adc-security' ), '', 'file_integrity' ),
+			'no_abandoned_plugins'     => array( __( 'Update or replace flagged plugins', 'adc-security' ), '', 'component_health' ),
+			'php_patched'              => array( __( 'Ask your host to update PHP', 'adc-security' ), '', 'php_status' ),
+			'woo_checkout_protection'  => array( __( 'Turn on checkout abuse protection', 'adc-security' ), 'woo_checkout_protection', 'woo_monitor_mode' ),
+		);
+	}
+
+	/**
+	 * One-line verdict for the score, written for the site owner.
+	 *
+	 * @param int $score 0-100.
+	 * @return string
+	 */
+	private function score_headline( $score ) {
+		if ( $score >= 90 ) {
+			return __( 'Your site is well protected.', 'adc-security' );
+		}
+		if ( $score >= 70 ) {
+			return __( 'Good protection, with a few gaps left.', 'adc-security' );
+		}
+		if ( $score >= 40 ) {
+			return __( 'Basic protection. The steps below close the biggest gaps.', 'adc-security' );
+		}
+		return __( 'Most protections are still off. Start with the first step; each one takes about a minute.', 'adc-security' );
+	}
+
+	/**
+	 * Security overview: score, verdict and the open checks as ordered steps,
+	 * highest impact first.
 	 *
 	 * @param array $score Result of ADC_Security_Score::calculate().
 	 */
-	private function render_score_card( array $score ) {
+	private function render_overview( array $score ) {
+		$steps  = $this->check_steps();
+		$open   = array();
+		$passed = array();
+		foreach ( $score['checks'] as $check ) {
+			if ( $check['passed'] ) {
+				$passed[] = $check;
+			} else {
+				$open[] = $check;
+			}
+		}
+		usort(
+			$open,
+			static function ( $a, $b ) {
+				return $b['weight'] - $a['weight'];
+			}
+		);
+
+		$total   = count( $score['checks'] );
+		$grade   = strtolower( $score['grade'] );
+		$visible = 5;
 		?>
-		<div class="postbox adc-dashboard-card">
-			<h2 class="hndle"><span><?php esc_html_e( 'Security Score', 'adc-security' ); ?></span></h2>
-			<div class="inside">
+		<section class="adc-overview" aria-labelledby="adc-overview-title">
+			<div class="adc-overview-status">
+				<h2 id="adc-overview-title" class="adc-overview-headline"><?php echo esc_html( $this->score_headline( (int) $score['score'] ) ); ?></h2>
 				<p class="adc-score-value">
-					<span class="adc-score-number adc-grade-<?php echo esc_attr( strtolower( $score['grade'] ) ); ?>"><?php echo (int) $score['score']; ?></span>
+					<span class="adc-score-number adc-grade-<?php echo esc_attr( $grade ); ?>"><?php echo (int) $score['score']; ?></span>
 					<span class="adc-score-max">/100</span>
-					<span class="adc-score-grade">(<?php echo esc_html( $score['grade'] ); ?>)</span>
+					<span class="adc-grade-pill adc-grade-pill-<?php echo esc_attr( $grade ); ?>">
+						<?php
+						/* translators: %s: letter grade */
+						printf( esc_html__( 'Grade %s', 'adc-security' ), esc_html( $score['grade'] ) );
+						?>
+					</span>
 				</p>
-				<ul class="adc-score-checklist">
-					<?php foreach ( $score['checks'] as $check ) : ?>
-						<li class="<?php echo $check['passed'] ? 'adc-check-pass' : 'adc-check-fail'; ?>">
-							<span class="dashicons <?php echo $check['passed'] ? 'dashicons-yes-alt' : 'dashicons-warning'; ?>"></span>
-							<?php if ( ! $check['passed'] && ! empty( $check['tab'] ) ) : ?>
-								<a href="<?php echo esc_url( add_query_arg( array( 'page' => 'adc-security', 'tab' => $check['tab'] ), admin_url( 'admin.php' ) ) ); ?>"><?php echo esc_html( $check['label'] ); ?></a>
-							<?php else : ?>
-								<?php echo esc_html( $check['label'] ); ?>
-							<?php endif; ?>
-						</li>
-					<?php endforeach; ?>
-				</ul>
+				<svg class="adc-score-bar adc-grade-<?php echo esc_attr( $grade ); ?>" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true" focusable="false"><rect class="adc-score-bar-track" width="100" height="6" rx="1" /><rect class="adc-score-bar-fill" width="<?php echo (int) max( 1, $score['score'] ); ?>" height="6" rx="1" /></svg>
+				<p class="adc-overview-count">
+					<?php
+					/* translators: 1: passed checks, 2: total checks */
+					printf( esc_html__( '%1$d of %2$d protections in place', 'adc-security' ), count( $passed ), (int) $total );
+					?>
+				</p>
 			</div>
-		</div>
+
+			<div class="adc-overview-steps">
+				<?php if ( empty( $open ) ) : ?>
+					<p class="adc-steps-done">
+						<span class="dashicons dashicons-yes-alt" aria-hidden="true"></span>
+						<?php esc_html_e( 'Every check passes. Keep WordPress, plugins and themes updated to stay here.', 'adc-security' ); ?>
+					</p>
+				<?php else : ?>
+					<h3 class="adc-steps-title"><?php esc_html_e( 'Next steps', 'adc-security' ); ?></h3>
+					<ol class="adc-steps">
+						<?php foreach ( array_slice( $open, 0, $visible ) as $check ) : ?>
+							<?php $this->render_step( $check, $steps ); ?>
+						<?php endforeach; ?>
+					</ol>
+					<?php if ( count( $open ) > $visible ) : ?>
+						<details class="adc-steps-more">
+							<summary>
+								<?php
+								$more = count( $open ) - $visible;
+								/* translators: %d: number of further steps */
+								printf( esc_html( _n( 'Show %d more step', 'Show %d more steps', $more, 'adc-security' ) ), (int) $more );
+								?>
+							</summary>
+							<ol class="adc-steps" start="<?php echo (int) $visible + 1; ?>">
+								<?php foreach ( array_slice( $open, $visible ) as $check ) : ?>
+									<?php $this->render_step( $check, $steps ); ?>
+								<?php endforeach; ?>
+							</ol>
+						</details>
+					<?php endif; ?>
+				<?php endif; ?>
+
+				<?php if ( ! empty( $passed ) ) : ?>
+					<details class="adc-steps-passed">
+						<summary>
+							<?php
+							/* translators: %d: number of checks that pass */
+							printf( esc_html( _n( '%d protection already in place', '%d protections already in place', count( $passed ), 'adc-security' ) ), count( $passed ) );
+							?>
+						</summary>
+						<ul>
+							<?php foreach ( $passed as $check ) : ?>
+								<li>
+									<span class="dashicons dashicons-yes" aria-hidden="true"></span>
+									<?php echo esc_html( $check['label'] ); ?>
+								</li>
+							<?php endforeach; ?>
+						</ul>
+					</details>
+				<?php endif; ?>
+			</div>
+		</section>
+		<?php
+	}
+
+	/**
+	 * One open check as a step: action, impact, Explain and Fix.
+	 *
+	 * @param array $check Check from ADC_Security_Score::calculate().
+	 * @param array $steps Result of check_steps().
+	 */
+	private function render_step( array $check, array $steps ) {
+		$step   = isset( $steps[ $check['id'] ] ) ? $steps[ $check['id'] ] : array( $check['label'], '', '' );
+		$weight = (int) $check['weight'];
+		if ( $weight >= 10 ) {
+			$impact = __( 'High impact', 'adc-security' );
+			$level  = 'high';
+		} elseif ( $weight >= 6 ) {
+			$impact = __( 'Medium impact', 'adc-security' );
+			$level  = 'medium';
+		} else {
+			$impact = __( 'Low impact', 'adc-security' );
+			$level  = 'low';
+		}
+
+		$url = '';
+		if ( ! empty( $check['tab'] ) ) {
+			$url = add_query_arg( array( 'page' => 'adc-security', 'tab' => $check['tab'] ), admin_url( 'admin.php' ) );
+			if ( '' !== $step[1] ) {
+				$url .= '#' . $step[1];
+			}
+		}
+		?>
+		<li class="adc-step adc-step-<?php echo esc_attr( $level ); ?>">
+			<span class="adc-step-text">
+				<span class="adc-step-label"><?php echo esc_html( $step[0] ); ?></span>
+				<span class="adc-step-meta">
+					<?php
+					/* translators: 1: impact level, 2: points */
+					printf( esc_html__( '%1$s, +%2$d points', 'adc-security' ), esc_html( $impact ), (int) $weight );
+					?>
+				</span>
+			</span>
+			<span class="adc-step-actions">
+				<?php ADC_Security_Help::render_button( $step[2] ); ?>
+				<?php if ( '' !== $url ) : ?>
+					<a class="button adc-step-fix" href="<?php echo esc_url( $url ); ?>">
+						<?php esc_html_e( 'Fix', 'adc-security' ); ?><span class="screen-reader-text">: <?php echo esc_html( $step[0] ); ?></span>
+					</a>
+				<?php endif; ?>
+			</span>
+		</li>
 		<?php
 	}
 
@@ -146,11 +322,13 @@ class ADC_Security_Dashboard {
 						);
 						?>
 					</p>
-					<?php if ( ! empty( $stats['sparkline'] ) ) : ?>
+					<?php if ( ! empty( $stats['sparkline'] ) && max( $stats['sparkline'] ) > 0 ) : ?>
 						<?php echo $this->render_sparkline( $stats['sparkline'] ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- built internally from esc_attr()'d numbers. ?>
+					<?php elseif ( 0 === (int) $stats['attempts_30d'] ) : ?>
+						<p class="adc-quiet-state"><?php esc_html_e( 'No failed logins in the last 30 days.', 'adc-security' ); ?></p>
 					<?php endif; ?>
 					<?php if ( ! empty( $stats['top_ips'] ) ) : ?>
-						<h4><?php esc_html_e( 'Top attacking IPs (30d)', 'adc-security' ); ?></h4>
+						<h3 class="adc-card-subhead"><?php esc_html_e( 'Top attacking IPs (30d)', 'adc-security' ); ?></h3>
 						<ul class="adc-dashboard-list">
 							<?php foreach ( $stats['top_ips'] as $row ) : ?>
 								<li><code><?php echo esc_html( $row['value'] ); ?></code> &mdash; <?php echo (int) $row['total']; ?></li>
@@ -308,14 +486,45 @@ class ADC_Security_Dashboard {
 	 * @param array $keys_status     Result of ADC_Security_Keys::get_status().
 	 */
 	private function render_system_card( array $htaccess_status, array $keys_status ) {
-		$logs = array_slice( ADC_Security_Logger::get_logs(), 0, 5 );
+		$logs = array_slice( ADC_Security_Logger::get_logs(), 0, 20 );
+		$php  = ADC_Security_Php_Status::assess( PHP_VERSION );
 		?>
 		<div class="postbox adc-dashboard-card">
 			<h2 class="hndle"><span><?php esc_html_e( 'System & Integrity', 'adc-security' ); ?></span></h2>
 			<div class="inside">
 				<ul class="adc-dashboard-list">
 					<li><?php esc_html_e( 'WordPress', 'adc-security' ); ?>: <strong><?php echo esc_html( get_bloginfo( 'version' ) ); ?></strong></li>
-					<li><?php esc_html_e( 'PHP', 'adc-security' ); ?>: <strong><?php echo esc_html( phpversion() ); ?></strong></li>
+					<li><?php esc_html_e( 'PHP', 'adc-security' ); ?>: <strong><?php echo esc_html( phpversion() ); ?></strong>
+						<?php if ( ADC_Security_Php_Status::needs_upgrade( PHP_VERSION ) ) : ?>
+							<span class="adc-dashboard-warning adc-dashboard-note">
+								<?php
+								echo esc_html(
+									ADC_Security_Php_Status::STATE_EOL === $php['state']
+										? sprintf( /* translators: %s: CVE ids */ __( 'End of life and affected by %s (remote code execution). Ask your host for PHP 8.2 or newer.', 'adc-security' ), ADC_Security_Php_Status::CVES )
+										: sprintf( /* translators: 1: CVE ids, 2: fixed PHP version */ __( 'Affected by %1$s (remote code execution). Ask your host for PHP %2$s or newer. Hosts that backport fixes keep the old number, so confirm with them.', 'adc-security' ), ADC_Security_Php_Status::CVES, $php['fixed'] )
+								);
+								?>
+							</span>
+							<?php ADC_Security_Help::render_button( 'php_status' ); ?>
+						<?php endif; ?>
+					</li>
+					<?php
+					$command_functions = ADC_Security_Php_Status::enabled_command_functions( (string) ini_get( 'disable_functions' ) );
+					$url_include       = ADC_Security_Php_Status::ini_is_on( ini_get( 'allow_url_include' ) );
+					?>
+					<?php if ( $command_functions ) : ?>
+						<li>
+							<?php esc_html_e( 'PHP command functions enabled', 'adc-security' ); ?>:
+							<strong><?php echo esc_html( implode( ', ', $command_functions ) ); ?></strong>
+							<span class="adc-dashboard-warning"><?php esc_html_e( 'If an attacker runs PHP code, these give control of the server. Ask your host to add them to disable_functions unless a plugin needs them.', 'adc-security' ); ?></span>
+						</li>
+					<?php endif; ?>
+					<?php if ( $url_include ) : ?>
+						<li>
+							<?php esc_html_e( 'allow_url_include', 'adc-security' ); ?>: <strong><?php esc_html_e( 'On', 'adc-security' ); ?></strong>
+							<span class="adc-dashboard-warning"><?php esc_html_e( 'Lets include() load remote code. Ask your host to turn it off.', 'adc-security' ); ?></span>
+						</li>
+					<?php endif; ?>
 					<li><?php esc_html_e( 'HTTPS', 'adc-security' ); ?>: <strong><?php echo is_ssl() ? esc_html__( 'Yes', 'adc-security' ) : esc_html__( 'No', 'adc-security' ); ?></strong></li>
 					<li>
 						<?php esc_html_e( 'Server rules', 'adc-security' ); ?>:
@@ -346,6 +555,7 @@ class ADC_Security_Dashboard {
 								</strong>
 								<span class="description">(<?php echo esc_html( human_time_diff( $integrity['completed_at'] ) ); ?> <?php esc_html_e( 'ago', 'adc-security' ); ?>)</span>
 							<?php endif; ?>
+							<?php ADC_Security_Help::render_button( 'file_integrity' ); ?>
 						</li>
 					<?php endif; ?>
 					<?php if ( class_exists( 'ADC_Security_Vulnerabilities' ) ) : ?>
@@ -382,20 +592,34 @@ class ADC_Security_Dashboard {
 									</ul>
 								<?php endif; ?>
 							<?php endif; ?>
+							<?php ADC_Security_Help::render_button( 'component_health' ); ?>
 						</li>
 					<?php endif; ?>
 				</ul>
 				<?php $this->render_cron_health_notice(); ?>
-				<h4><?php esc_html_e( 'Recent activity', 'adc-security' ); ?></h4>
+				<h3 class="adc-card-subhead"><?php esc_html_e( 'Recent errors and warnings', 'adc-security' ); ?></h3>
 				<?php if ( empty( $logs ) ) : ?>
-					<p class="description"><?php esc_html_e( 'No recent errors or warnings.', 'adc-security' ); ?></p>
+					<p class="adc-quiet-state"><?php esc_html_e( 'Nothing to report.', 'adc-security' ); ?></p>
 				<?php else : ?>
-					<ul class="adc-dashboard-list">
-						<?php foreach ( $logs as $log ) : ?>
+					<ul class="adc-dashboard-list adc-log-list">
+						<?php foreach ( $this->group_logs( $logs ) as $log ) : ?>
 							<li>
-								<span class="adc-log-level"><?php echo esc_html( $log['level'] ); ?></span>
-								<?php echo esc_html( $log['message'] ); ?>
-								<span class="description"><?php echo esc_html( $log['timestamp'] ); ?></span>
+								<span class="adc-log-level adc-log-level-<?php echo esc_attr( strtolower( $log['level'] ) ); ?>"><?php echo esc_html( ucfirst( strtolower( $log['level'] ) ) ); ?></span>
+								<span class="adc-log-message">
+									<?php echo esc_html( $log['message'] ); ?>
+									<?php if ( $log['count'] > 1 ) : ?>
+										<span class="adc-log-count">
+											<?php
+											/* translators: %d: how many times the same message was logged */
+											printf( esc_html__( '%d times', 'adc-security' ), (int) $log['count'] );
+											?>
+										</span>
+									<?php endif; ?>
+									<?php if ( false !== stripos( $log['message'], 'email' ) ) : ?>
+										<span class="adc-log-hint"><?php esc_html_e( 'Your site cannot send email. An SMTP plugin usually fixes this.', 'adc-security' ); ?></span>
+									<?php endif; ?>
+								</span>
+								<time class="adc-log-time"><?php echo esc_html( $log['timestamp'] ); ?></time>
 							</li>
 						<?php endforeach; ?>
 					</ul>
@@ -403,6 +627,27 @@ class ADC_Security_Dashboard {
 			</div>
 		</div>
 		<?php
+	}
+
+	/**
+	 * Collapse repeated log messages into one row (newest timestamp kept),
+	 * so five identical errors read as one problem.
+	 *
+	 * @param array $logs Log rows, newest first.
+	 * @return array Up to 5 rows, each with an added 'count'.
+	 */
+	private function group_logs( array $logs ) {
+		$grouped = array();
+		foreach ( $logs as $log ) {
+			$key = $log['level'] . '|' . $log['message'];
+			if ( isset( $grouped[ $key ] ) ) {
+				++$grouped[ $key ]['count'];
+				continue;
+			}
+			$log['count']    = 1;
+			$grouped[ $key ] = $log;
+		}
+		return array_slice( array_values( $grouped ), 0, 5 );
 	}
 
 	/**
