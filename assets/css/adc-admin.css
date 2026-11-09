@@ -1242,6 +1242,23 @@
     color: var(--adc-ok-icon);
 }
 
+/* 2FA enrollment QR code: white plate so it scans on any admin background. */
+.adc-2fa-qr {
+    display: inline-block;
+    margin: 8px 0 12px;
+    padding: 10px;
+    background: #fff;
+    border: 1px solid var(--adc-line);
+    border-radius: 4px;
+    line-height: 0;
+}
+
+.adc-2fa-qr svg {
+    display: block;
+    max-width: 100%;
+    height: auto;
+}
+
 h2 .adc-help-trigger {
     font-size: 13px;
     font-weight: 400;

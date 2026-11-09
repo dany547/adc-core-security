@@ -699,7 +699,19 @@ class ADC_Security_2fa {
 		$issuer     = get_bloginfo( 'name' );
 		$otpauthUri = ADC_Security_Totp::provisioning_uri( $pending_secret, $account, $issuer );
 		?>
-		<p><?php esc_html_e( 'Scan this into your authenticator app (Google Authenticator, Aegis, 1Password, etc.), or enter the key manually, then confirm with the 6-digit code it shows.', 'adc-security' ); ?></p>
+		<p><?php esc_html_e( 'Scan this QR code with an authenticator app (Google Authenticator, Aegis, 1Password, etc.), or enter the key manually, then confirm with the 6-digit code the app shows.', 'adc-security' ); ?></p>
+		<?php
+		// Rendered locally from the pending secret; the markup is digits and hex only.
+		$qr_svg = class_exists( 'ADC_Security_QR' ) ? ADC_Security_QR::svg( $otpauthUri, 6 ) : '';
+
+		if ( '' !== $qr_svg ) :
+			?>
+			<div class="adc-2fa-qr">
+				<?php echo $qr_svg; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Locally generated SVG markup. ?>
+			</div>
+			<?php
+		endif;
+		?>
 		<p>
 			<?php esc_html_e( 'Manual key:', 'adc-security' ); ?>
 			<code><?php echo esc_html( chunk_split( $pending_secret, 4, ' ' ) ); ?></code>

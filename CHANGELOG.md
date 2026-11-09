@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.15.0] - 2026-11-09
+### Added
+- **QR code when turning on 2FA**: the setup screen now shows a scannable QR code next to the manual key, so the account goes into an authenticator app by scanning instead of typing 32 characters by hand. The symbol is drawn on the server by a small bundled encoder (`ADC_Security_QR`, byte mode, error correction level M, versions 1 to 40), so the secret is never handed to an external QR service and the setup screen needs no JavaScript. If a payload cannot fit, the QR is skipped and the manual key stays.
+
 ## [1.14.0] - 2026-10-22
 ### Added
 - **PHP version check** for the core PHP flaws CVE-2026-109618 and CVE-2026-109619 (remote code execution without logging in, PHP 5.4 to 8.5.11; fixed in 8.2.35, 8.3.36, 8.4.27 and 8.5.12). The dashboard warns when the running PHP is older than the fix or end of life, and the security score gets a "PHP version includes the fixes" check. These flaws sit in PHP itself, before WordPress loads, so a plugin cannot patch them: the only real fix is a PHP upgrade from your host. Hosts that backport fixes keep the old version number, so the warning tells you to confirm with them.

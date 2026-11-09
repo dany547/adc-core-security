@@ -309,6 +309,7 @@ class ADC_Security_Core {
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-events.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-stats.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-totp.php';
+		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-qr.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-2fa.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-rate-limit.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-firewall-matchers.php';
