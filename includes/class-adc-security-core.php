@@ -299,7 +299,11 @@ class ADC_Security_Core {
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-settings.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-login.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-hardening.php';
-		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-captcha.php';
+		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-shapes-generator.php';
+			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-shapes-renderer.php';
+			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-shapes-validator.php';
+			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-shapes-captcha.php';
+			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-captcha.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-updater.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-logger.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-score.php';

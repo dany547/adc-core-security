@@ -240,9 +240,21 @@ class ADC_Security_Help {
 
 			'captcha_type'           => array(
 				'title' => __( 'Login captcha', 'adc-security' ),
-				'what'  => __( "A small test on the login form that people pass easily and scripts do not.\n\nMath captcha asks a simple sum and works without any outside service. Cloudflare Turnstile usually checks the visitor invisibly, without a puzzle; it needs a free Cloudflare account and loads a script from Cloudflare.", 'adc-security' ),
+				'what'  => __( "A small test on the login form that people pass easily and scripts do not.\n\nMath captcha asks a simple sum and works without any outside service. Cloudflare Turnstile usually checks the visitor invisibly, without a puzzle; it needs a free Cloudflare account and loads a script from Cloudflare.\n\nThe shape puzzle asks the visitor to drag a few lines onto a dotted outline. It runs on your own server, needs no outside service and needs the PHP GD extension.", 'adc-security' ),
 				'when'  => __( 'When the Activity log shows many failed logins even with brute-force protection on, or you want an extra hurdle on the lost-password form.', 'adc-security' ),
-				'risk'  => __( 'Full-page caching of the login page can make the math captcha fail; exclude the login page from cache. Turnstile sends visitor data to Cloudflare, which may need a mention in your privacy policy. Choose None and save to remove it.', 'adc-security' ),
+				'risk'  => __( 'Full-page caching of the login page can make the math captcha fail; exclude the login page from cache. Turnstile sends visitor data to Cloudflare, which may need a mention in your privacy policy. The shape puzzle needs JavaScript; turn on the text question fallback for visitors who cannot use it. On the WooCommerce lost-password page it needs \'unsafe-inline\' in the Content Security Policy script-src. Choose None and save to remove it.', 'adc-security' ),
+			),
+			'shapes_ttl'             => array(
+				'title' => __( 'Puzzle lifetime', 'adc-security' ),
+				'what'  => __( 'How long one shape puzzle stays valid, in seconds. When it runs out, a new puzzle loads by itself.', 'adc-security' ),
+				'when'  => __( 'Leave the default unless visitors on slow connections run out of time before they finish.', 'adc-security' ),
+				'risk'  => __( 'A longer lifetime gives bots more time per puzzle; a very short one frustrates people.', 'adc-security' ),
+			),
+			'shapes_fallback_enabled' => array(
+				'title' => __( 'Text question fallback', 'adc-security' ),
+				'what'  => __( 'Adds an "I can\'t solve this visually" button to the puzzle and a no-JavaScript option that asks a simple sum instead.', 'adc-security' ),
+				'when'  => __( 'When some visitors cannot use the puzzle, for example with a screen reader or without JavaScript.', 'adc-security' ),
+				'risk'  => __( 'The sum is weaker than the puzzle, which is why it has its own, stricter limit per IP.', 'adc-security' ),
 			),
 			'turnstile_site_key'     => array(
 				'title' => __( 'Turnstile keys', 'adc-security' ),

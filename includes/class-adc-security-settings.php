@@ -259,6 +259,9 @@ class ADC_Security_Settings {
                     'none'      => 'None',
                     'math'      => 'Simple Math Captcha',
                     'turnstile' => 'Cloudflare Turnstile',
+                    'shapes'    => ADC_Security_Shapes_Renderer::is_supported()
+                        ? __( 'Shape puzzle (self-hosted)', 'adc-security' )
+                        : __( 'Shape puzzle (needs the PHP GD extension)', 'adc-security' ),
                 ),
             )
         );
@@ -284,6 +287,77 @@ class ADC_Security_Settings {
             array(
                 'label_for' => 'turnstile_secret_key',
                 'description' => 'Required if using Cloudflare Turnstile.',
+            )
+        );
+
+        add_settings_field(
+            'shapes_ttl',
+            __( 'Puzzle lifetime (seconds)', 'adc-security' ),
+            array( $this, 'render_number_field' ),
+            'adc_security_captcha',
+            'adc_security_captcha_section',
+            array(
+                'label_for'   => 'shapes_ttl',
+                'min'         => 20,
+                'max'         => 120,
+                'default'     => 40,
+                'description' => __( 'How long one shape puzzle stays valid. A new one loads by itself when it runs out.', 'adc-security' ),
+            )
+        );
+
+        add_settings_field(
+            'shapes_idle_cycles',
+            __( 'Auto-refresh limit', 'adc-security' ),
+            array( $this, 'render_number_field' ),
+            'adc_security_captcha',
+            'adc_security_captcha_section',
+            array(
+                'label_for'   => 'shapes_idle_cycles',
+                'min'         => 1,
+                'max'         => 10,
+                'default'     => 3,
+                'description' => __( 'After this many unused refreshes the puzzle pauses until the visitor touches it.', 'adc-security' ),
+            )
+        );
+
+        add_settings_field(
+            'shapes_rate_per_min',
+            __( 'Puzzles per minute per IP', 'adc-security' ),
+            array( $this, 'render_number_field' ),
+            'adc_security_captcha',
+            'adc_security_captcha_section',
+            array(
+                'label_for'   => 'shapes_rate_per_min',
+                'min'         => 3,
+                'max'         => 60,
+                'default'     => 10,
+                'description' => __( 'Limit on new puzzles requested from one IP address. Allowlisted IPs are exempt.', 'adc-security' ),
+            )
+        );
+
+        add_settings_field(
+            'shapes_fallback_enabled',
+            __( 'Text question fallback', 'adc-security' ),
+            array( $this, 'render_checkbox_field' ),
+            'adc_security_captcha',
+            'adc_security_captcha_section',
+            array(
+                'label_for'   => 'shapes_fallback_enabled',
+                'description' => __( 'Shows an "I can\'t solve this visually" button and a no-JavaScript option with a simple sum. Weaker than the puzzle, so it has its own stricter limit.', 'adc-security' ),
+            )
+        );
+
+        add_settings_field(
+            'shapes_fallback_rate',
+            __( 'Fallback attempts per 10 minutes per IP', 'adc-security' ),
+            array( $this, 'render_number_field' ),
+            'adc_security_captcha',
+            'adc_security_captcha_section',
+            array(
+                'label_for' => 'shapes_fallback_rate',
+                'min'       => 1,
+                'max'       => 20,
+                'default'   => 5,
             )
         );
 
@@ -1614,7 +1688,24 @@ class ADC_Security_Settings {
 			$new_input['bf_lockout_duration'] = absint( $input['bf_lockout_duration'] );
 		}
 		if ( isset( $input['captcha_type'] ) ) {
-			$new_input['captcha_type'] = sanitize_key( $input['captcha_type'] );
+			$captcha_type              = sanitize_key( $input['captcha_type'] );
+			$new_input['captcha_type'] = in_array( $captcha_type, array( 'none', 'math', 'turnstile', 'shapes' ), true ) ? $captcha_type : 'none';
+		}
+		$shapes_numbers = array(
+			'shapes_ttl'           => array( 20, 120 ),
+			'shapes_idle_cycles'   => array( 1, 10 ),
+			'shapes_rate_per_min'  => array( 3, 60 ),
+			'shapes_fallback_rate' => array( 1, 20 ),
+		);
+		foreach ( $shapes_numbers as $key => $range ) {
+			if ( ! isset( $input[ $key ] ) ) {
+				continue;
+			}
+			if ( '' === trim( (string) $input[ $key ] ) ) {
+				unset( $new_input[ $key ] ); // Falls back to the default.
+				continue;
+			}
+			$new_input[ $key ] = max( $range[0], min( $range[1], absint( $input[ $key ] ) ) );
 		}
 		if ( isset( $input['turnstile_site_key'] ) ) {
 			$new_input['turnstile_site_key'] = sanitize_text_field( $input['turnstile_site_key'] );
@@ -1644,6 +1735,7 @@ class ADC_Security_Settings {
 			'disable_rest_api',
 			'security_headers',
 			'login_honeypot',
+			'shapes_fallback_enabled',
 			'login_success_notification',
 			'prevent_user_enumeration',
 			'admin_session_expiration_enabled',

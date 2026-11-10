@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.16.1] - 2026-11-10
+### Fixed
+- **Shape puzzle can now be completed by a person**: lines used to start turned by 45 to 135 degrees, so dropping one on the outline never lined up. Lines are now drawn at their final angle and at the same size as the outline, so a line dropped on its side covers it exactly. Sides have clearly different lengths and no two are parallel, decoy spots stay away from the outline, and the rotate gesture is gone. A visitor who fails five times in a row waits two minutes before the next try.
+
+## [1.16.0] - 2026-11-10
+### Added
+- **Self-hosted shape puzzle captcha** (`captcha_type` = shapes): the visitor drags a few lines onto a dotted outline. It runs entirely on your own server, with no outside service. Keyboard support, an optional text question fallback (off by default) and per-IP limits on new puzzles are included. It needs the PHP GD extension; without GD the login form keeps the math captcha and an admin notice explains why.
+
 ## [1.15.0] - 2026-11-09
 ### Added
 - **QR code when turning on 2FA**: the setup screen now shows a scannable QR code next to the manual key, so the account goes into an authenticator app by scanning instead of typing 32 characters by hand. The symbol is drawn on the server by a small bundled encoder (`ADC_Security_QR`, byte mode, error correction level M, versions 1 to 40), so the secret is never handed to an external QR service and the setup screen needs no JavaScript. If a payload cannot fit, the QR is skipped and the manual key stays.

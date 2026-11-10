@@ -19,6 +19,13 @@ class ADC_Security_Captcha {
 	private $options;
 
 	/**
+	 * Shape puzzle captcha (captcha_type = shapes), when active.
+	 *
+	 * @var ADC_Security_Shapes_Captcha|null
+	 */
+	private $shapes = null;
+
+	/**
 	 * Constructor.
 	 */
 	public function __construct() {
@@ -30,6 +37,14 @@ class ADC_Security_Captcha {
             $this->init_math_captcha();
         } elseif ( 'turnstile' === $captcha_type ) {
             $this->init_turnstile();
+        } elseif ( 'shapes' === $captcha_type ) {
+            if ( class_exists( 'ADC_Security_Shapes_Captcha' ) && ADC_Security_Shapes_Renderer::is_supported() ) {
+                $this->shapes = new ADC_Security_Shapes_Captcha( is_array( $this->options ) ? $this->options : array(), $this );
+                $this->shapes->register();
+            } else {
+                $this->init_math_captcha();
+                add_action( 'admin_notices', array( $this, 'render_gd_missing_notice' ) );
+            }
         }
 
         // Honeypot (Always init if enabled, independent of Captcha type)
@@ -75,35 +90,64 @@ class ADC_Security_Captcha {
         add_action( 'lostpassword_post', array( $this, 'validate_math_lostpassword' ), 10, 1 );
     }
 
-    public function render_math_captcha() {
-        $num1 = rand( 1, 9 );
-        $num2 = rand( 1, 9 );
-        $sum  = $num1 + $num2;
-
-        // Store the answer server-side in a transient keyed by a random token.
-        // The client only receives the token, never the answer or a derivable hash.
+    /**
+     * Create a math challenge: the answer is stored server-side under a random token.
+     *
+     * @return array{question:string, token:string}
+     */
+    public function create_math_challenge() {
+        $num1  = wp_rand( 1, 9 );
+        $num2  = wp_rand( 1, 9 );
         $token = wp_generate_password( 32, false );
-        set_transient( 'adc_math_captcha_' . $token, $sum, 5 * MINUTE_IN_SECONDS );
+        set_transient( 'adc_math_captcha_' . $token, $num1 + $num2, 5 * MINUTE_IN_SECONDS );
+
+        return array(
+            'question' => $num1 . ' + ' . $num2,
+            'token'    => $token,
+        );
+    }
+
+    /**
+     * One-time check of a math answer. The transient is deleted whatever the outcome.
+     *
+     * @param string $token  Raw token from the form (already unslashed).
+     * @param mixed  $answer Submitted answer.
+     * @return bool
+     */
+    public function check_math_answer( $token, $answer ) {
+        $transient_key = 'adc_math_captcha_' . sanitize_text_field( (string) $token );
+        $expected      = get_transient( $transient_key );
+        delete_transient( $transient_key );
+
+        return false !== $expected && (int) $answer === (int) $expected;
+    }
+
+    public function render_math_captcha() {
+        $challenge = $this->create_math_challenge();
 
         echo '<p class="adc-math-captcha">
-            <label for="adc_math_captcha">Security Question: ' . $num1 . ' + ' . $num2 . ' = ?</label>
+            <label for="adc_math_captcha">Security Question: ' . $challenge['question'] . ' = ?</label>
             <input type="number" name="adc_math_captcha" id="adc_math_captcha" class="input" value="" size="20" required />
-            <input type="hidden" name="adc_math_token" value="' . esc_attr( $token ) . '" />
+            <input type="hidden" name="adc_math_token" value="' . esc_attr( $challenge['token'] ) . '" />
         </p>';
+    }
+
+    /**
+     * Admin notice when shapes is selected but the GD extension is missing.
+     */
+    public function render_gd_missing_notice() {
+        if ( ! current_user_can( 'manage_options' ) ) {
+            return;
+        }
+        echo '<div class="notice notice-warning"><p>' . esc_html__( 'ADC Security: the shape puzzle needs the PHP GD extension, which is not available on this server. The login form uses the math captcha until GD is installed.', 'adc-security' ) . '</p></div>';
     }
 
     public function validate_math_captcha( $user, $username, $password ) {
         if ( isset( $_POST['adc_math_captcha'] ) && isset( $_POST['adc_math_token'] ) ) {
-            $token  = sanitize_text_field( wp_unslash( $_POST['adc_math_token'] ) );
+            $token  = wp_unslash( $_POST['adc_math_token'] );
             $answer = (int) $_POST['adc_math_captcha'];
-            $transient_key = 'adc_math_captcha_' . $token;
 
-            $expected = get_transient( $transient_key );
-
-            // Delete the transient regardless of outcome (one-time use).
-            delete_transient( $transient_key );
-
-            if ( false === $expected || $answer !== (int) $expected ) {
+            if ( ! $this->check_math_answer( $token, $answer ) ) {
                 return new WP_Error( 'captcha_error', '<strong>Error</strong>: Incorrect CAPTCHA answer.' );
             }
         } else {
@@ -197,13 +241,10 @@ class ADC_Security_Captcha {
         }
 
         if ( isset( $_POST['adc_math_captcha'] ) && isset( $_POST['adc_math_token'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing
-            $token         = sanitize_text_field( wp_unslash( $_POST['adc_math_token'] ) ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
-            $answer        = (int) $_POST['adc_math_captcha']; // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
-            $transient_key = 'adc_math_captcha_' . $token;
-            $expected      = get_transient( $transient_key );
-            delete_transient( $transient_key );
+            $token  = wp_unslash( $_POST['adc_math_token'] ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
+            $answer = (int) $_POST['adc_math_captcha']; // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
 
-            if ( false === $expected || $answer !== (int) $expected ) {
+            if ( ! $this->check_math_answer( $token, $answer ) ) {
                 $errors->add( 'captcha_error', '<strong>Error</strong>: Incorrect CAPTCHA answer.' );
             }
 

@@ -64,6 +64,7 @@ class ADC_Security_Events {
 			'2fa_recovery_used'   => 'Two-factor recovery code used',
 			'2fa_reauth_failed'   => 'Two-factor reauthentication failed',
 			'rate_limited'        => 'Rate limit reached',
+			'captcha_failed'      => 'Captcha failed',
 			'integrity_alert'     => 'File integrity alert',
 			'virtual_patch'       => 'Firewall rule matched',
 			'woo_checkout_blocked'       => 'WooCommerce checkout blocked',

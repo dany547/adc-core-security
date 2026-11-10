@@ -1,0 +1,184 @@
+/* ADC Security: shape puzzle captcha. Starts at 320 px; no fixed widths. */
+
+.adc-shapes {
+	margin: 0 0 16px;
+	max-width: 100%;
+	box-sizing: border-box;
+}
+
+.adc-shapes *,
+.adc-shapes *::before,
+.adc-shapes *::after {
+	box-sizing: border-box;
+}
+
+.adc-shapes [hidden] {
+	display: none !important;
+}
+
+.adc-shapes__label {
+	margin: 0 0 8px;
+	font-size: 14px;
+	font-weight: 600;
+	line-height: 1.4;
+	color: #1d2327;
+}
+
+.adc-shapes__stage {
+	position: relative;
+	width: 100%;
+	max-width: 360px;
+	aspect-ratio: 3 / 5;
+	margin: 0 auto;
+	user-select: none;
+	-webkit-user-select: none;
+	-webkit-touch-callout: none;
+}
+
+@supports not (aspect-ratio: 1) {
+	.adc-shapes__stage {
+		height: 0;
+		padding-top: 166.67%;
+	}
+
+	.adc-shapes__canvas {
+		position: absolute;
+		top: 0;
+		left: 0;
+	}
+}
+
+/* Only the play area takes pointer gestures; the rest of the page scrolls normally. */
+.adc-shapes__canvas {
+	display: block;
+	width: 100%;
+	height: 100%;
+	touch-action: none;
+	border-radius: 4px;
+	background: #F7F8FA;
+}
+
+.adc-shapes.has-key-focus .adc-shapes__canvas {
+	outline: 2px solid #2271B1;
+	outline-offset: 2px;
+}
+
+.adc-shapes__overlay {
+	position: absolute;
+	inset: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 16px;
+	text-align: center;
+	font-size: 14px;
+	color: #1d2327;
+	background: rgba(247, 248, 250, 0.92);
+	border-radius: 4px;
+}
+
+.adc-shapes__timer {
+	height: 3px;
+	max-width: 360px;
+	margin: 6px auto 0;
+	background: #DCDCDE;
+	overflow: hidden;
+}
+
+.adc-shapes__timer-fill {
+	display: block;
+	height: 100%;
+	background: #2271B1;
+	transform-origin: left;
+	transform: scaleX(var(--adc-shapes-progress, 1));
+	transition: transform 0.25s linear;
+}
+
+.adc-shapes__timer.is-low .adc-shapes__timer-fill {
+	background: #B32D2E;
+}
+
+/* Keyboard buttons exist for focus and screen readers only. */
+.adc-shapes__keys {
+	position: relative;
+	height: 0;
+	overflow: hidden;
+}
+
+.adc-shapes__key {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	margin: -1px;
+	padding: 0;
+	border: 0;
+	overflow: hidden;
+	clip: rect(0 0 0 0);
+	clip-path: inset(50%);
+	white-space: nowrap;
+	background: none;
+}
+
+.adc-shapes__status {
+	min-height: 1.4em;
+	margin: 6px 0 0;
+	font-size: 13px;
+	color: #1d2327;
+}
+
+.adc-shapes__help {
+	margin: 6px 0 0;
+	font-size: 12px;
+	line-height: 1.4;
+	color: #50575e;
+}
+
+.adc-shapes__actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px 16px;
+	margin: 8px 0 0;
+}
+
+.adc-shapes__actions button {
+	display: inline-flex;
+	align-items: center;
+	min-height: 44px;
+	padding: 0 4px;
+}
+
+.adc-shapes__math {
+	margin: 0 0 12px;
+}
+
+.adc-shapes__math-label {
+	display: block;
+	margin: 0 0 6px;
+	font-size: 14px;
+	font-weight: 600;
+	color: #1d2327;
+}
+
+.adc-shapes__math input.input {
+	width: 100%;
+	min-height: 44px;
+}
+
+@media (max-width: 340px) {
+	.adc-shapes__label {
+		font-size: 13px;
+	}
+
+	.adc-shapes__actions {
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 0;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.adc-shapes__timer-fill {
+		transition: none;
+	}
+}
