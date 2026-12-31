@@ -77,6 +77,7 @@ class ADC_Security_2fa {
 		add_action( 'login_form_' . self::LOGIN_ACTION, array( $this, 'handle_2fa_challenge' ) );
 
 		add_action( 'admin_init', array( $this, 'enforce_grace_period' ), 9 );
+		add_filter( 'rest_authentication_errors', array( $this, 'enforce_grace_period_rest' ), 110 );
 		add_filter( 'woocommerce_prevent_admin_access', array( $this, 'allow_required_2fa_profile' ), 100 );
 
 		add_filter( 'wp_is_application_passwords_available_for_user', array( $this, 'maybe_block_application_passwords' ), 10, 2 );
@@ -85,6 +86,7 @@ class ADC_Security_2fa {
 		add_action( 'validate_password_reset', array( $this, 'validate_password_policy_reset' ), 10, 2 );
 		add_action( 'woocommerce_save_account_details_errors', array( $this, 'validate_account_password_policy' ), 10, 2 );
 		add_filter( 'woocommerce_process_registration_errors', array( $this, 'validate_registration_password_policy' ), 10, 3 );
+		add_filter( 'rest_request_before_callbacks', array( $this, 'validate_password_policy_rest' ), 10, 3 );
 	}
 
 	// -------------------------------------------------------------------------
@@ -1329,21 +1331,24 @@ class ADC_Security_2fa {
 	// Enforcement (required roles + grace period)
 	// -------------------------------------------------------------------------
 
-	public function enforce_grace_period() {
-		if ( wp_doing_ajax() || wp_doing_cron() ) {
-			return;
-		}
-
-		$user = wp_get_current_user();
-		if ( ! $user || ! $user->exists() || $this->is_enabled( $user->ID ) ) {
-			return;
+	/**
+	 * Whether a user is in a role that requires 2FA, has not enabled it, and
+	 * has passed the configured grace period. Starts the grace clock on first
+	 * sight so wp-admin and REST enforce the same window.
+	 *
+	 * @param WP_User|null $user User to check.
+	 * @return bool
+	 */
+	private function is_grace_period_overdue( $user ) {
+		if ( ! ( $user instanceof WP_User ) || ! $user->exists() || $this->is_enabled( $user->ID ) ) {
+			return false;
 		}
 
 		$options        = get_option( ADC_Security_Settings::OPTION_NAME, array() );
 		$required_roles = isset( $options['2fa_required_roles'] ) && is_array( $options['2fa_required_roles'] ) ? $options['2fa_required_roles'] : array();
 
 		if ( empty( $required_roles ) || ! array_intersect( $required_roles, (array) $user->roles ) ) {
-			return;
+			return false;
 		}
 
 		$first_seen = (int) get_user_meta( $user->ID, self::META_REQUIRED_SINCE, true );
@@ -1353,7 +1358,17 @@ class ADC_Security_2fa {
 		}
 
 		$grace_days = isset( $options['2fa_grace_days'] ) ? (int) $options['2fa_grace_days'] : 0;
-		if ( time() < $first_seen + ( $grace_days * DAY_IN_SECONDS ) ) {
+
+		return time() >= $first_seen + ( $grace_days * DAY_IN_SECONDS );
+	}
+
+	public function enforce_grace_period() {
+		if ( wp_doing_ajax() || wp_doing_cron() ) {
+			return;
+		}
+
+		$user = wp_get_current_user();
+		if ( ! $this->is_grace_period_overdue( $user ) ) {
 			return;
 		}
 
@@ -1379,6 +1394,69 @@ class ADC_Security_2fa {
 		}
 		wp_safe_redirect( $target );
 		exit;
+	}
+
+	/**
+	 * Block REST API requests from logged-in users who are overdue for required 2FA,
+	 * except WooCommerce Store API routes and application-password requests.
+	 *
+	 * @param WP_Error|null|true $result Existing REST authentication result.
+	 * @return WP_Error|null|true
+	 */
+	public function enforce_grace_period_rest( $result ) {
+		if ( is_wp_error( $result ) || ! is_user_logged_in() ) {
+			return $result;
+		}
+
+		$user = wp_get_current_user();
+		if ( ! ( $user instanceof WP_User ) || ! $user->exists() ) {
+			return $result;
+		}
+
+		if ( $this->application_password_user_id === (int) $user->ID ) {
+			return $result;
+		}
+
+		if ( $this->is_wc_store_rest_route() ) {
+			return $result;
+		}
+
+		if ( ! $this->is_grace_period_overdue( $user ) ) {
+			return $result;
+		}
+
+		$setup_url = current_user_can( 'manage_options' )
+			? admin_url( 'admin.php?page=adc-security&tab=2fa' )
+			: admin_url( 'profile.php' ) . '#adc-2fa';
+
+		return new WP_Error(
+			'adc_2fa_setup_required',
+			sprintf(
+				/* translators: %s: URL where the user can set up two-factor authentication */
+				__( 'Two-factor authentication is required for your account. Set it up at %s before using the REST API.', 'adc-security' ),
+				$setup_url
+			),
+			array( 'status' => 403 )
+		);
+	}
+
+	/**
+	 * Whether the current REST route is under WooCommerce's /wc/store namespace.
+	 *
+	 * @return bool
+	 */
+	private function is_wc_store_rest_route() {
+		if ( ! isset( $GLOBALS['wp'] ) || ! is_object( $GLOBALS['wp'] ) || ! isset( $GLOBALS['wp']->query_vars ) || ! is_array( $GLOBALS['wp']->query_vars ) ) {
+			return false;
+		}
+
+		$route = isset( $GLOBALS['wp']->query_vars['rest_route'] ) ? $GLOBALS['wp']->query_vars['rest_route'] : '';
+		if ( ! is_string( $route ) || '' === $route || '/' !== $route[0] || 0 === strpos( $route, '//' ) || false !== strpos( $route, '..' ) ) {
+			return false;
+		}
+
+		$normalized = rtrim( $route, '/' );
+		return '/wc/store' === $normalized || 0 === strpos( $normalized, '/wc/store/' );
 	}
 
 	/** Allow WooCommerce customers to reach their own required enrollment and recovery codes. */
@@ -1460,6 +1538,52 @@ class ADC_Security_2fa {
 		if ( is_string( $password ) && '' !== $password ) {
 			$this->check_password_policy( wp_unslash( $password ), $errors );
 		}
+	}
+
+	/**
+	 * Enforce the password policy on REST user create/update endpoints,
+	 * including sub-requests dispatched through /batch/v1.
+	 *
+	 * @param mixed           $response Existing response or error.
+	 * @param array           $handler  Matched route handler.
+	 * @param WP_REST_Request $request  Current REST request.
+	 * @return mixed
+	 */
+	public function validate_password_policy_rest( $response, $handler, $request ) {
+		if ( ! empty( $response ) || ! ( $request instanceof WP_REST_Request ) ) {
+			return $response;
+		}
+
+		$method = strtoupper( (string) $request->get_method() );
+		if ( ! in_array( $method, array( 'POST', 'PUT', 'PATCH' ), true ) ) {
+			return $response;
+		}
+
+		$route = rtrim( (string) $request->get_route(), '/' );
+		$items = array();
+		if ( 1 === preg_match( '#^/(?:wp/v2/users(?:/(?:\d+|me))?|wc/v\d+/customers(?:/\d+)?)$#i', $route ) ) {
+			$items[] = array( 'password' => $request->get_param( 'password' ) );
+		} elseif ( 1 === preg_match( '#^/wc/v\d+/customers/batch$#i', $route ) ) {
+			// WooCommerce saves these directly, without a request for each customer.
+			$items = array_merge( (array) $request->get_param( 'create' ), (array) $request->get_param( 'update' ) );
+		}
+
+		$errors = new WP_Error();
+		foreach ( $items as $item ) {
+			if ( is_array( $item ) && isset( $item['password'] ) && is_string( $item['password'] ) && '' !== $item['password'] ) {
+				// REST parameters are not slashed by WordPress; pass the raw string.
+				$this->check_password_policy( $item['password'], $errors );
+			}
+		}
+		$codes = $errors->get_error_codes();
+		if ( ! empty( $codes ) ) {
+			foreach ( $codes as $code ) {
+				$errors->add_data( array( 'status' => 400 ), $code );
+			}
+			return $errors;
+		}
+
+		return $response;
 	}
 
 	/**

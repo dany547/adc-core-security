@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.18.0] - 2026-12-31
+### Security
+- **A false address header can no longer switch off firewall blocking.** Any visitor could send a header such as `X-Forwarded-For` and make the scanner and search rules only log their requests. The plugin now learns whether the site is behind a proxy from administrator visits only. After updating, open wp-admin once.
+- **Limits hold when many requests arrive at the same moment**: rate limits, checkout, card testing and firewall counters are now counted one at a time. The login lockout counts every failure too; a few passwords sent in the same instant can still be checked before it closes.
+- **Required 2FA also applies to the REST API**: a user who is past the grace period cannot keep working there without setting up 2FA.
+- **The password policy also applies to passwords set through the REST API**, for WordPress users and WooCommerce customers.
+- WooCommerce email limits treat `name+tag@` (and dots in Gmail addresses) as the same customer.
+
+### Added
+- **Email alerts for new vulnerabilities**: one message for each new problem, with the version that fixes it. Works with the known-vulnerability feed; closed plugins are reported without it. Use the `adc_security_vulnerability_alert_recipients` filter to change the recipients.
+- **Inactive plugins and all themes are checked too.** The feed now receives the names (slugs) of all installed plugins and themes, still nothing about your users, address or content.
+- **Scan now** buttons for the file integrity and component scans on the dashboard. A new integrity scan also starts by itself after WordPress or a plugin is updated, and the alert email lists the files.
+- **Activity log** records changes to the firewall, the security keys and the server rules.
+
+### Fixed
+- The file integrity scan does more work in each step, continues by itself if a step is interrupted, and the dashboard shows what it is checking.
+- **"Disable REST API (Public)" no longer breaks the WooCommerce cart and checkout blocks** for visitors, or the Content-Security-Policy reports. Use the `adc_security_public_rest_routes` filter to allow other routes, for example a contact form.
+- A failed vulnerability lookup no longer hides problems that were already known.
+- Shape puzzle: a line placed with the keyboard can be moved with the mouse, and the text question allows the full number of tries.
+- The firewall recognises servers that already restore the visitor's address behind Cloudflare, so its address-based rules can block there.
+- Deactivating the plugin removes its scheduled tasks.
+
 ## [1.17.0] - 2026-12-31
 ### Fixed
 - **File integrity scan now finishes.** It used to stay on the WordPress core step forever, so plugins and uploads were never checked and no alert was sent. Progress is saved between runs, a stuck scan from an older version restarts by itself, and the dashboard lists what was found.

@@ -29,12 +29,27 @@ class ADC_Hardening_Die_Exception extends Exception {
 $GLOBALS['h_state'] = array(
 	'options'    => array(),
 	'hooks'      => array(),
+	'filters'    => array(),
 	'removed'    => array(),
 	'is_admin'   => false,
 	'logged_in'  => false,
 	'ssl'        => true,
 	'doing_ajax' => false,
 );
+
+if ( ! class_exists( 'WP_Error' ) ) {
+	class WP_Error {
+		public $code;
+		public $message;
+		public $data;
+
+		public function __construct( $code = '', $message = '', $data = '' ) {
+			$this->code    = $code;
+			$this->message = $message;
+			$this->data    = $data;
+		}
+	}
+}
 
 function get_option( $name, $default = false ) {
 	return array_key_exists( $name, $GLOBALS['h_state']['options'] ) ? $GLOBALS['h_state']['options'][ $name ] : $default;
@@ -44,6 +59,17 @@ function add_action( $hook, $callback, $priority = 10, $args = 1 ) {
 }
 function add_filter( $hook, $callback, $priority = 10, $args = 1 ) {
 	add_action( $hook, $callback, $priority, $args );
+}
+function apply_filters( $hook, $value ) {
+	if ( empty( $GLOBALS['h_state']['filters'][ $hook ] ) ) {
+		return $value;
+	}
+	$args = array_slice( func_get_args(), 1 );
+	foreach ( $GLOBALS['h_state']['filters'][ $hook ] as $callback ) {
+		$value   = call_user_func_array( $callback, $args );
+		$args[0] = $value;
+	}
+	return $value;
 }
 function remove_action( $hook, $callback, $priority = 10 ) {
 	$GLOBALS['h_state']['removed'][] = array( $hook, $callback, $priority );
@@ -63,6 +89,9 @@ function wp_doing_ajax() {
 }
 function home_url( $path = '' ) {
 	return 'https://example.test' . $path;
+}
+function rest_url( $path = '' ) {
+	return 'https://example.test/wp-json/' . ltrim( $path, '/' );
 }
 function esc_html__( $text, $domain = null ) {
 	return $text;
@@ -98,6 +127,7 @@ function wp_die( $message = '', $title = '', $args = array() ) {
 }
 
 require_once ABSPATH . 'includes/class-adc-security-csp.php';
+require_once ABSPATH . 'includes/class-adc-security-csp-reports.php';
 require_once ABSPATH . 'includes/class-adc-security-hardening.php';
 
 $fail = static function ( $message ) {
@@ -116,6 +146,7 @@ $reset = static function ( $options = array(), $state = array() ) {
 		array(
 			'options'    => array( 'adc_security_options' => $options ),
 			'hooks'      => array(),
+			'filters'    => array(),
 			'removed'    => array(),
 			'is_admin'   => false,
 			'logged_in'  => false,
@@ -126,6 +157,7 @@ $reset = static function ( $options = array(), $state = array() ) {
 	);
 	$_GET  = array();
 	$_POST = array();
+	unset( $GLOBALS['wp'], $_SERVER['REQUEST_URI'] );
 };
 
 $hooks = static function ( $hook ) {
@@ -312,9 +344,13 @@ foreach ( array( 'send_headers', 'login_init', 'admin_init', 'rest_pre_serve_req
 
 $reflection = new ReflectionClass( 'ADC_Security_Hardening' );
 $build      = $reflection->getMethod( 'build_security_headers' );
-$build->setAccessible( true );
+if ( PHP_VERSION_ID < 80100 ) {
+	$build->setAccessible( true );
+}
 $sent_prop = $reflection->getProperty( 'sent_security_headers' );
-$sent_prop->setAccessible( true );
+if ( PHP_VERSION_ID < 80100 ) {
+	$sent_prop->setAccessible( true );
+}
 
 $front = $build->invoke( $hardening, true );
 $assert(
@@ -359,6 +395,131 @@ $hardening = new ADC_Security_Hardening();
 $http_headers = $build->invoke( $hardening, false );
 $assert( ! isset( $http_headers['Strict-Transport-Security'] ), 'HSTS sent without HTTPS.' );
 $assert( ! isset( $http_headers['Content-Security-Policy'] ), 'CSP sent with csp_mode off.' );
+
+// ---------------------------------------------------------------------------
+// Disable REST API (Public): Store API (when WooCommerce active), CSP report
+// endpoint, strict prefix matching, traversal/spoofing rejection, and filter.
+// ---------------------------------------------------------------------------
+
+$set_rest_route = static function ( $route ) {
+	$wp             = new stdClass();
+	$wp->query_vars = array( 'rest_route' => $route );
+	$GLOBALS['wp']  = $wp;
+};
+
+$reset( array( 'disable_rest_api' => 1 ) );
+$hardening = new ADC_Security_Hardening();
+$rest_hooks = $hooks( 'rest_authentication_errors' );
+$assert( 1 === count( $rest_hooks ), 'rest_authentication_errors filter was not registered.' );
+$rest_check = $rest_hooks[0]['callback'];
+
+$is_401 = static function ( $res ) {
+	return $res instanceof WP_Error && 'rest_not_logged_in' === $res->code && isset( $res->data['status'] ) && 401 === $res->data['status'];
+};
+
+// Without WooCommerce active, /wc/store stays blocked, while the exact CSP report route passes.
+$set_rest_route( '/wc/store' );
+$assert( $is_401( call_user_func( $rest_check, null ) ), '/wc/store must be blocked when WooCommerce is inactive.' );
+$set_rest_route( '/wc/store/v1/cart' );
+$assert( $is_401( call_user_func( $rest_check, null ) ), '/wc/store/v1/cart must be blocked when WooCommerce is inactive.' );
+
+$csp_route = '/' . trim( ADC_Security_Csp_Reports::REST_NAMESPACE, '/' ) . '/' . ltrim( ADC_Security_Csp_Reports::REST_ROUTE, '/' );
+$set_rest_route( $csp_route );
+$assert( null === call_user_func( $rest_check, null ), 'CSP report route must pass through with null result.' );
+$set_rest_route( $csp_route . '/' );
+$assert( null === call_user_func( $rest_check, null ), 'CSP report route with trailing slash must pass through.' );
+$set_rest_route( $csp_route . '/extra' );
+$assert( $is_401( call_user_func( $rest_check, null ) ), 'Sub-path under CSP report route must stay blocked.' );
+$set_rest_route( $csp_route . '2' );
+$assert( $is_401( call_user_func( $rest_check, null ) ), 'Sibling prefix of CSP report route must stay blocked.' );
+
+// Missing $GLOBALS['wp'], non-string rest_route, and REQUEST_URI/$_POST spoofing must stay blocked.
+unset( $GLOBALS['wp'] );
+$assert( $is_401( call_user_func( $rest_check, null ) ), 'Missing $GLOBALS[wp] must stay blocked.' );
+
+$set_rest_route( array( $csp_route ) );
+$assert( $is_401( call_user_func( $rest_check, null ) ), 'Non-string rest_route must stay blocked.' );
+
+$set_rest_route( '/wp/v2/users' );
+$_SERVER['REQUEST_URI'] = '/wp-json' . $csp_route;
+$_POST['rest_route']    = $csp_route;
+$assert( $is_401( call_user_func( $rest_check, null ) ), 'REQUEST_URI and $_POST must never bypass resolved rest_route.' );
+unset( $_SERVER['REQUEST_URI'], $_POST['rest_route'] );
+
+// Existing error/result and logged-in users pass through unchanged.
+$existing_error = new WP_Error( 'other_error', 'Already failed', array( 'status' => 403 ) );
+$set_rest_route( $csp_route );
+$assert( $existing_error === call_user_func( $rest_check, $existing_error ), 'Existing WP_Error must be returned unchanged.' );
+$set_rest_route( '/wp/v2/users' );
+$assert( true === call_user_func( $rest_check, true ), 'Existing truthy auth result must be returned unchanged.' );
+$GLOBALS['h_state']['logged_in'] = true;
+$assert( null === call_user_func( $rest_check, null ), 'Logged-in users must pass through.' );
+$GLOBALS['h_state']['logged_in'] = false;
+
+// Activate WooCommerce and test Store API allowlist and blocked look-alikes.
+if ( ! class_exists( 'WooCommerce' ) ) {
+	class WooCommerce {}
+}
+
+foreach ( array( '/wc/store', '/wc/store/', '/wc/store/v1/cart', '/wc/store/v1/checkout', '/wc/store/v1/batch' ) as $allowed_route ) {
+	$set_rest_route( $allowed_route );
+	$assert( null === call_user_func( $rest_check, null ), 'Allowed WooCommerce Store API route was blocked: ' . $allowed_route );
+}
+
+foreach ( array(
+	'/wc/storefront',
+	'/wc/storefront/v1/items',
+	'/wc/v3/orders',
+	'/batch/v1',
+	'/wp/v2/users',
+	'//wc/store',
+	'//wc/store/v1/cart',
+	'/wc/store/../wp/v2/users',
+	'/wc/store/v1/..',
+	'/',
+	'',
+	'wc/store',
+) as $blocked_route ) {
+	$set_rest_route( $blocked_route );
+	$assert( $is_401( call_user_func( $rest_check, null ) ), 'Disallowed REST route was not blocked: ' . $blocked_route );
+}
+
+// Filter adc_security_public_rest_routes: valid prefix allowed with exact-or-slash rule; invalid entries ignored.
+$GLOBALS['h_state']['filters']['adc_security_public_rest_routes'] = array(
+	static function ( $prefixes ) {
+		$prefixes[] = '/contact-form-7/v1';
+		$prefixes[] = '';
+		$prefixes[] = '/';
+		$prefixes[] = '///';
+		$prefixes[] = null;
+		$prefixes[] = 123;
+		$prefixes[] = array( '/wp/v2' );
+		$prefixes[] = 'wp/v2';
+		$prefixes[] = '//wp/v2';
+		$prefixes[] = '/wp/..';
+		return $prefixes;
+	},
+);
+
+foreach ( array( '/contact-form-7/v1', '/contact-form-7/v1/', '/contact-form-7/v1/contact-forms/1/feedback' ) as $allowed_route ) {
+	$set_rest_route( $allowed_route );
+	$assert( null === call_user_func( $rest_check, null ), 'Filtered public REST route was blocked: ' . $allowed_route );
+}
+
+foreach ( array( '/contact-form-7/v10/feedback', '/contact-form-7/v1/../wp/v2/users', '/wp/v2/users', '/wp/v2', '/' ) as $blocked_route ) {
+	$set_rest_route( $blocked_route );
+	$assert( $is_401( call_user_func( $rest_check, null ) ), 'Route bypassing filter rules was not blocked: ' . $blocked_route );
+}
+
+// Non-array filter return fails closed without warning.
+$GLOBALS['h_state']['filters']['adc_security_public_rest_routes'] = array(
+	static function () {
+		return 'not-an-array';
+	},
+);
+$set_rest_route( '/wc/store/v1/cart' );
+$assert( $is_401( call_user_func( $rest_check, null ) ), 'Non-array filter return did not fail closed.' );
+$GLOBALS['h_state']['filters'] = array();
 
 // ---------------------------------------------------------------------------
 // XML-RPC early 403 once XMLRPC_REQUEST is defined.

@@ -332,6 +332,11 @@ NGINX;
 			}
 		}
 
+		$previous_state = get_option( self::STATE_OPTION, array() );
+		$previous_rules = ( is_array( $previous_state ) && isset( $previous_state['rules'] ) && is_array( $previous_state['rules'] ) )
+			? $previous_state['rules']
+			: array();
+
 		update_option(
 			self::STATE_OPTION,
 			array(
@@ -342,6 +347,22 @@ NGINX;
 			),
 			false
 		);
+
+		if ( class_exists( 'ADC_Security_Events' ) ) {
+			$added_rules   = array_values( array_diff( $rule_keys, $previous_rules ) );
+			$removed_rules = array_values( array_diff( $previous_rules, $rule_keys ) );
+			$severity      = ! empty( $removed_rules ) ? ADC_Security_Events::SEVERITY_WARNING : ADC_Security_Events::SEVERITY_NOTICE;
+			$this->log_event(
+				'htaccess_applied',
+				$severity,
+				implode( ', ', $rule_keys ),
+				array(
+					'rules'   => $rule_keys,
+					'added'   => $added_rules,
+					'removed' => $removed_rules,
+				)
+			);
+		}
 
 		return true;
 	}
@@ -383,13 +404,57 @@ NGINX;
 			return new WP_Error( 'adc_htaccess_revert_failed', 'The managed .htaccess block could not be removed safely.' );
 		}
 
+		$previous_state = get_option( self::STATE_OPTION, array() );
+		$previous_rules = ( is_array( $previous_state ) && isset( $previous_state['rules'] ) && is_array( $previous_state['rules'] ) )
+			? $previous_state['rules']
+			: array();
+
 		$result = $this->write_file( $path, $updated );
 		if ( is_wp_error( $result ) ) {
 			return $result;
 		}
 
 		delete_option( self::STATE_OPTION );
+		if ( class_exists( 'ADC_Security_Events' ) ) {
+			$this->log_event(
+				'htaccess_reverted',
+				ADC_Security_Events::SEVERITY_WARNING,
+				'.htaccess',
+				array( 'removed_rules' => $previous_rules )
+			);
+		}
 		return true;
+	}
+
+	/**
+	 * Record an .htaccess apply or revert event in the Activity log.
+	 *
+	 * @param string $type     Event type slug.
+	 * @param int    $severity ADC_Security_Events::SEVERITY_* constant.
+	 * @param string $object   Short human-readable summary for the Details column.
+	 * @param array  $context  Allowlisted rule keys only.
+	 */
+	private function log_event( $type, $severity, $object, array $context = array() ) {
+		$user_id  = function_exists( 'get_current_user_id' ) ? (int) get_current_user_id() : 0;
+		$username = '';
+		if ( $user_id > 0 && function_exists( 'wp_get_current_user' ) ) {
+			$user = wp_get_current_user();
+			if ( $user && isset( $user->user_login ) && is_string( $user->user_login ) ) {
+				$username = $user->user_login;
+			}
+		}
+
+		ADC_Security_Events::log(
+			$type,
+			$severity,
+			array(
+				'user_id'  => $user_id,
+				'username' => $username,
+				'ip'       => class_exists( 'ADC_Security_Ip' ) ? ADC_Security_Ip::get_client_ip() : '',
+				'object'   => $object,
+				'context'  => $context,
+			)
+		);
 	}
 
 	/**

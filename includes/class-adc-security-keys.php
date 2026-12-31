@@ -174,6 +174,15 @@ class ADC_Security_Keys {
 			);
 		}
 
+		if ( class_exists( 'ADC_Security_Events' ) ) {
+			$severity = is_wp_error( $result ) ? ADC_Security_Events::SEVERITY_WARNING : ADC_Security_Events::SEVERITY_NOTICE;
+			$context  = array( 'keys_count' => count( $new_values ) );
+			if ( is_wp_error( $result ) ) {
+				$context['2fa_update_failed'] = true;
+			}
+			$this->log_event( 'keys_regenerated', $severity, $context );
+		}
+
 		return $result;
 	}
 
@@ -228,11 +237,58 @@ class ADC_Security_Keys {
 
 		$result = ADC_Security_2fa::apply_salt_rotation( $prepared );
 		if ( is_wp_error( $result ) ) {
+			if ( class_exists( 'ADC_Security_Events' ) ) {
+				$this->log_event(
+					'keys_restored',
+					ADC_Security_Events::SEVERITY_WARNING,
+					array(
+						'keys_count'        => count( $new_values ),
+						'2fa_update_failed' => true,
+					)
+				);
+			}
 			return $result;
 		}
 
 		delete_option( self::BACKUP_OPTION );
+		if ( class_exists( 'ADC_Security_Events' ) ) {
+			$this->log_event(
+				'keys_restored',
+				ADC_Security_Events::SEVERITY_WARNING,
+				array( 'keys_count' => count( $new_values ) )
+			);
+		}
 		return true;
+	}
+
+	/**
+	 * Record a key rotation or restore event without including any key or salt material.
+	 *
+	 * @param string $type     Event type slug.
+	 * @param int    $severity ADC_Security_Events::SEVERITY_* constant.
+	 * @param array  $context  Non-sensitive metadata only.
+	 */
+	private function log_event( $type, $severity, array $context = array() ) {
+		$user_id  = function_exists( 'get_current_user_id' ) ? (int) get_current_user_id() : 0;
+		$username = '';
+		if ( $user_id > 0 && function_exists( 'wp_get_current_user' ) ) {
+			$user = wp_get_current_user();
+			if ( $user && isset( $user->user_login ) && is_string( $user->user_login ) ) {
+				$username = $user->user_login;
+			}
+		}
+
+		ADC_Security_Events::log(
+			$type,
+			$severity,
+			array(
+				'user_id'  => $user_id,
+				'username' => $username,
+				'ip'       => class_exists( 'ADC_Security_Ip' ) ? ADC_Security_Ip::get_client_ip() : '',
+				'object'   => 'wp-config.php',
+				'context'  => $context,
+			)
+		);
 	}
 
 	/**

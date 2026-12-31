@@ -572,7 +572,12 @@
 		if (this.kg && this.kg.i === i) {
 			this.kg = null;
 		}
-		from = { anchor: piece.anchor, pos: { x: piece.pos.x, y: piece.pos.y } };
+		from = {
+			anchor: piece.anchor,
+			mode: piece.mode,
+			atCell: this.isAtCell(i),
+			pos: { x: piece.pos.x, y: piece.pos.y }
+		};
 		if (piece.anchor !== null) {
 			if (this.anchors[piece.anchor].occupied === i) {
 				this.anchors[piece.anchor].occupied = null;
@@ -642,6 +647,10 @@
 		if (a.tap) {
 			// Tap (no real movement): the piece goes back to where it was.
 			this.restoreFrom(a.i, a.from);
+		} else if (a.from.mode === 'k' || (a.from.anchor === null && !a.from.atCell)) {
+			// Pointer chains must start in the tray cell; return a keyboard-placed piece there instead of appending to a keyboard chain.
+			this.returnToTray(a.i);
+			this.announce(this.i18n.returned || this.i18n.lost);
 		} else {
 			a.gesture.push([piece.pos.x, piece.pos.y, this.rel()]);
 			j = this.snap(a.i);

@@ -62,21 +62,67 @@ class ADC_Security_Ip {
 	 * @return bool
 	 */
 	public static function is_client_ip_reliable() {
-		$options = get_option( 'adc_security_options', array() );
-		$header  = is_array( $options ) && isset( $options['trusted_proxy_header'] ) ? trim( (string) $options['trusted_proxy_header'] ) : '';
-		$proxies = is_array( $options ) && isset( $options['trusted_proxies'] ) ? self::parse_list( (string) $options['trusted_proxies'] ) : array();
+		list( $header, $proxies, $config ) = self::proxy_config();
 
-		return self::evaluate_client_ip_reliability( $_SERVER, $header, $proxies ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- raw values are validated inside.
+		$remote = self::sanitize_ip( $_SERVER['REMOTE_ADDR'] ?? '' ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Validated as an IP.
+		if ( self::ip_matches_any( $remote, $proxies ) ) {
+			$key   = 'HTTP_' . str_replace( '-', '_', strtoupper( $header ) );
+			$value = $_SERVER[ $key ] ?? ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Validated as an IP chain.
+			if ( '' === $header || ! is_string( $value ) || '' === self::resolve_forwarded_ip( $value, $proxies ) ) {
+				return false;
+			}
+		} else {
+			// PHP's private/reserved flags do not cover shared, documentation or multicast ranges.
+			$non_public = array( '100.64.0.0/10', '192.0.2.0/24', '198.51.100.0/24', '203.0.113.0/24', '224.0.0.0/4', '2001:db8::/32', 'ff00::/8' );
+			if ( ! filter_var( $remote, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) || self::ip_matches_any( $remote, $non_public ) ) {
+				return false;
+			}
+		}
+
+		$state = get_option( 'adc_security_proxy_state', array() );
+		if ( isset( $state['reliable'], $state['config'] ) && is_bool( $state['reliable'] ) && $config === $state['config'] ) {
+			return $state['reliable'];
+		}
+
+		return self::evaluate_client_ip_reliability( $_SERVER, $header, $proxies ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Raw values are validated inside.
 	}
 
 	/**
-	 * Pure decision behind is_client_ip_reliable(), so it can be tested offline.
+	 * Learn the site's forwarding setup from an authenticated wp-admin page.
+	 */
+	public static function learn_proxy_state() {
+		global $pagenow;
+
+		if ( wp_doing_ajax() || in_array( $pagenow, array( 'admin-ajax.php', 'admin-post.php' ), true ) || ! is_user_logged_in() || ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
+
+		list( $header, $proxies, $config ) = self::proxy_config();
+		$reliable = self::evaluate_client_ip_reliability( $_SERVER, $header, $proxies ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Raw values are validated inside.
+		$state    = get_option( 'adc_security_proxy_state', array() );
+
+		if ( ( $state['reliable'] ?? null ) !== $reliable || ( $state['config'] ?? null ) !== $config ) {
+			update_option( 'adc_security_proxy_state', array( 'reliable' => $reliable, 'checked_at' => time(), 'config' => $config ), true );
+		}
+	}
+
+	/**
+	 * Return the trusted proxy settings with a fingerprint of their configuration.
 	 *
-	 * Trade-off: when no trusted proxy header is configured, any client-supplied
-	 * forwarding header causes this to return false so sites behind an
-	 * unconfigured CDN/proxy downgrade IP-based rules to monitor instead of
-	 * blocking all visitors as one IP. Callers must treat this result as
-	 * request-scoped and never persist it to the database.
+	 * @return array
+	 */
+	private static function proxy_config() {
+		$options = get_option( 'adc_security_options', array() );
+		$header  = trim( (string) ( $options['trusted_proxy_header'] ?? '' ) );
+		$proxies = (string) ( $options['trusted_proxies'] ?? '' );
+
+		return array( $header, self::parse_list( $proxies ), hash( 'sha256', $header . "\n" . $proxies ) );
+	}
+
+	/**
+	 * Detect an unconfigured proxy from the headers of one request. Used only
+	 * to learn the site state on a verified admin request or before that state
+	 * has been learned.
 	 *
 	 * @param array    $server  Server variables (REMOTE_ADDR and HTTP_* headers).
 	 * @param string   $header  Configured trusted proxy header, or '' when not set.
@@ -115,8 +161,13 @@ class ADC_Security_Ip {
 			return '' !== self::resolve_forwarded_ip( $server[ $configured_key ], $proxies );
 		}
 
+		$remote = self::sanitize_ip( $server['REMOTE_ADDR'] ?? '' );
 		foreach ( $forwarding_keys as $key ) {
 			if ( ! empty( $server[ $key ] ) ) {
+				// The web server already put the visitor's address in REMOTE_ADDR (mod_remoteip, real_ip).
+				if ( '' !== $remote && is_string( $server[ $key ] ) && in_array( $remote, array_map( array( __CLASS__, 'sanitize_ip' ), explode( ',', $server[ $key ] ) ), true ) ) {
+					continue;
+				}
 				// A forwarding header arrived but no proxy is trusted to set it.
 				return false;
 			}
@@ -187,7 +238,7 @@ class ADC_Security_Ip {
 	 * @return string Canonical validated IP (IPv4-mapped IPv6 unwrapped to IPv4), or ''.
 	 */
 	private static function sanitize_ip( $ip ) {
-		$packed = self::pack_ip( (string) $ip );
+		$packed = self::pack_ip( $ip );
 		if ( false === $packed ) {
 			return '';
 		}

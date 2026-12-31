@@ -28,6 +28,14 @@ function add_filter( $hook, $callback, $priority = 10, $args = 1 ) {
 function apply_filters( $hook, $value ) {
 	return $value;
 }
+function wp_using_ext_object_cache() {
+	return false;
+}
+function wp_cache_delete( $key, $group ) {}
+function wp_cache_get( $key, $group ) {
+	return false;
+}
+
 function get_transient( $key ) {
 	$state = $GLOBALS['test_state']['transients'];
 	if ( ! isset( $state[ $key ] ) ) {
@@ -122,6 +130,10 @@ class WP_Error {
 	public function get_error_code() {
 		$codes = array_keys( $this->errors );
 		return $codes ? $codes[0] : '';
+	}
+	public function get_error_message() {
+		$code = $this->get_error_code();
+		return '' !== $code && ! empty( $this->errors[ $code ] ) ? $this->errors[ $code ][0] : '';
 	}
 }
 
@@ -412,21 +424,110 @@ if ( $gd ) {
 }
 
 // -----------------------------------------------------------------------------
-// 6. The AJAX math fallback uses the same signed and single-use challenge.
+// 6. The AJAX math fallback uses the same signed and single-use challenge,
+//    charges shapes_fb only on issue (full N tries), refuses unissued tokens,
+//    and rate-limits direct answer POSTs without issuing.
 // -----------------------------------------------------------------------------
+cap_reset();
+$captcha = new ADC_Security_Captcha();
+$glue    = new ADC_Security_Shapes_Captcha(
+	array(
+		'captcha_type'            => 'shapes',
+		'shapes_fallback_enabled' => 1,
+		'shapes_fallback_rate'    => 3,
+	),
+	$captcha
+);
+$ip     = $GLOBALS['test_state']['ip'];
+$refill = max( 1, (int) round( 600 / 3 ) );
+
+// Exhaust the issue bucket (simulating 3 issued fallback questions).
+for ( $i = 0; $i < 3; $i++ ) {
+	if ( ! ADC_Security_Rate_Limit::consume_token( 'shapes_fb', $ip, 3, $refill ) ) {
+		cap_fail( 'shapes_fb issue bucket admits its configured rate' );
+	}
+}
+// All 3 answers must still be accepted without charging shapes_fb a second time.
+for ( $i = 0; $i < 3; $i++ ) {
+	$math = $captcha->create_math_challenge();
+	if ( ! preg_match( '/^([1-9]) \+ ([1-9])$/', $math['question'], $operands ) ) {
+		cap_fail( 'math question format' );
+		break;
+	}
+	$_POST['adc_math_token']   = $math['token'];
+	$_POST['adc_math_captcha'] = (string) ( (int) $operands[1] + (int) $operands[2] );
+	if ( true !== $glue->check_submission( 'login' ) ) {
+		cap_fail( 'fallback submission #' . ( $i + 1 ) . ' should not be double-charged against shapes_fb' );
+	}
+}
+
+// Direct answer POSTs with never-issued tokens are refused and still rate-limited.
+cap_reset();
+$glue = new ADC_Security_Shapes_Captcha(
+	array(
+		'captcha_type'            => 'shapes',
+		'shapes_fallback_enabled' => 1,
+		'shapes_fallback_rate'    => 2,
+	),
+	new ADC_Security_Captcha()
+);
+$never_issued = str_repeat( 'Z', 32 ) . '.' . str_repeat( '0', 64 );
+$_POST['adc_math_token']   = $never_issued;
+$_POST['adc_math_captcha'] = '10';
+$r1 = $glue->check_submission( 'login' );
+$r2 = $glue->check_submission( 'login' );
+$r3 = $glue->check_submission( 'login' );
+if ( ! is_wp_error( $r1 ) || false === strpos( $r1->get_error_message(), 'Incorrect answer' ) ) {
+	cap_fail( 'never-issued fallback token must be refused' );
+}
+if ( ! is_wp_error( $r2 ) || false === strpos( $r2->get_error_message(), 'Incorrect answer' ) ) {
+	cap_fail( 'second unissued fallback token must be refused before rate limit' );
+}
+if ( ! is_wp_error( $r3 ) || false === strpos( $r3->get_error_message(), 'Too many attempts' ) ) {
+	cap_fail( 'direct fallback answer POSTs without issuing must hit answer rate limit' );
+}
+if ( empty( $GLOBALS['test_state']['events'] ) || 'rate_limited' !== $GLOBALS['test_state']['events'][0][0] ) {
+	cap_fail( 'fallback answer rate limit did not log rate_limited event' );
+}
+
 if ( $gd ) {
+	cap_reset();
+	$glue = new ADC_Security_Shapes_Captcha(
+		array(
+			'captcha_type'            => 'shapes',
+			'shapes_fallback_enabled' => 1,
+			'shapes_fallback_rate'    => 3,
+		),
+		new ADC_Security_Captcha()
+	);
+	for ( $attempt = 1; $attempt <= 3; $attempt++ ) {
+		$res  = $glue->build_challenge_response( array( 'ctx' => 'login', 'mode' => 'fallback' ), true );
+		$body = $res['body'];
+		if ( 200 !== $res['status'] || array( 'mode', 'token', 'question', 'ttl' ) !== array_keys( $body ) || ! preg_match( '/^([1-9]) \+ ([1-9])$/', $body['question'], $operands ) ) {
+			cap_fail( 'fallback response #' . $attempt . ' only exposes the visible question, token and lifetime' );
+			break;
+		}
+		$_POST['adc_math_token']   = $body['token'];
+		$_POST['adc_math_captcha'] = (string) ( (int) $operands[1] + (int) $operands[2] );
+		if ( $user !== $glue->validate_login( $user, 'shopper', 'test-password' ) ) {
+			cap_fail( 'fallback attempt #' . $attempt . ' of 3 should succeed without double-charging' );
+		}
+	}
+	$over = $glue->build_challenge_response( array( 'ctx' => 'login', 'mode' => 'fallback' ), true );
+	if ( 429 !== $over['status'] || 'rate_limited' !== $over['body']['code'] ) {
+		cap_fail( '4th fallback issue must be rate limited' );
+	}
+
+	// Single-use check: replaying an already-answered fallback token fails.
 	cap_reset();
 	$glue = new ADC_Security_Shapes_Captcha( array( 'captcha_type' => 'shapes', 'shapes_fallback_enabled' => 1 ), new ADC_Security_Captcha() );
 	$res  = $glue->build_challenge_response( array( 'ctx' => 'login', 'mode' => 'fallback' ), true );
 	$body = $res['body'];
-	if ( 200 !== $res['status'] || array( 'mode', 'token', 'question', 'ttl' ) !== array_keys( $body ) || ! preg_match( '/^([1-9]) \+ ([1-9])$/', $body['question'], $operands ) ) {
-		cap_fail( 'fallback response only exposes the visible question, token and lifetime' );
-	} else {
-		$_POST['adc_math_token']   = $body['token'];
-		$_POST['adc_math_captcha'] = (string) ( (int) $operands[1] + (int) $operands[2] );
-		if ( $user !== $glue->validate_login( $user, 'shopper', 'test-password' ) || ! is_wp_error( $glue->validate_login( $user, 'shopper', 'test-password' ) ) ) {
-			cap_fail( 'Woo shape fallback accepts the correct text answer only once' );
-		}
+	preg_match( '/^([1-9]) \+ ([1-9])$/', $body['question'], $operands );
+	$_POST['adc_math_token']   = $body['token'];
+	$_POST['adc_math_captcha'] = (string) ( (int) $operands[1] + (int) $operands[2] );
+	if ( $user !== $glue->validate_login( $user, 'shopper', 'test-password' ) || ! is_wp_error( $glue->validate_login( $user, 'shopper', 'test-password' ) ) ) {
+		cap_fail( 'Woo shape fallback accepts the correct text answer only once' );
 	}
 }
 

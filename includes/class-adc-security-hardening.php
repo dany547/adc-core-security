@@ -332,15 +332,88 @@ class ADC_Security_Hardening {
 	 * Disable REST API for non-authenticated users
 	 */
 	private function init_disable_rest_api() {
-		add_filter( 'rest_authentication_errors', function( $result ) {
-			if ( ! empty( $result ) ) {
-				return $result;
-			}
-			if ( ! is_user_logged_in() ) {
-				return new WP_Error( 'rest_not_logged_in', 'You are not currently logged in.', array( 'status' => 401 ) );
-			}
+		add_filter( 'rest_authentication_errors', array( $this, 'restrict_public_rest_api' ) );
+	}
+
+	/**
+	 * Block unauthenticated REST requests except explicitly allowed public routes.
+	 *
+	 * Reads only the route WordPress resolved into $GLOBALS['wp']->query_vars['rest_route'],
+	 * never $_SERVER['REQUEST_URI'] or $_POST.
+	 *
+	 * @param WP_Error|null|true $result Existing authentication result.
+	 * @return WP_Error|null|true
+	 */
+	public function restrict_public_rest_api( $result ) {
+		if ( ! empty( $result ) ) {
 			return $result;
-		});
+		}
+		if ( is_user_logged_in() ) {
+			return $result;
+		}
+		if ( $this->is_public_rest_route() ) {
+			return $result;
+		}
+		return new WP_Error( 'rest_not_logged_in', 'You are not currently logged in.', array( 'status' => 401 ) );
+	}
+
+	/**
+	 * Whether the resolved REST route stays reachable for guests when public REST is disabled.
+	 *
+	 * @return bool
+	 */
+	private function is_public_rest_route() {
+		if ( ! isset( $GLOBALS['wp'] ) || ! is_object( $GLOBALS['wp'] ) || ! isset( $GLOBALS['wp']->query_vars ) || ! is_array( $GLOBALS['wp']->query_vars ) ) {
+			return false;
+		}
+
+		$route = isset( $GLOBALS['wp']->query_vars['rest_route'] ) ? $GLOBALS['wp']->query_vars['rest_route'] : '';
+		if ( ! is_string( $route ) || '' === $route || '/' !== $route[0] || 0 === strpos( $route, '//' ) || false !== strpos( $route, '..' ) ) {
+			return false;
+		}
+
+		$normalized = rtrim( $route, '/' );
+		if ( '' === $normalized ) {
+			return false;
+		}
+
+		if ( class_exists( 'ADC_Security_Csp_Reports' ) ) {
+			$csp_route = '/' . trim( ADC_Security_Csp_Reports::REST_NAMESPACE, '/' ) . '/' . ltrim( ADC_Security_Csp_Reports::REST_ROUTE, '/' );
+			if ( $normalized === rtrim( $csp_route, '/' ) ) {
+				return true;
+			}
+		}
+
+		$prefixes = class_exists( 'WooCommerce' ) ? array( '/wc/store' ) : array();
+
+		/**
+		 * Filter REST route prefixes that remain reachable without logging in
+		 * when "Disable REST API (Public)" is enabled.
+		 *
+		 * Entries must be strings starting with '/' (for example '/contact-form-7/v1').
+		 * A route matches only the exact prefix or a path beneath it separated by '/'.
+		 *
+		 * @param string[] $prefixes Allowed route prefixes.
+		 */
+		$prefixes = apply_filters( 'adc_security_public_rest_routes', $prefixes );
+		if ( ! is_array( $prefixes ) ) {
+			return false;
+		}
+
+		foreach ( $prefixes as $prefix ) {
+			if ( ! is_string( $prefix ) ) {
+				continue;
+			}
+			$prefix = rtrim( $prefix, '/' );
+			if ( '' === $prefix || '/' !== $prefix[0] || 0 === strpos( $prefix, '//' ) || false !== strpos( $prefix, '..' ) ) {
+				continue;
+			}
+			if ( $normalized === $prefix || 0 === strpos( $normalized, $prefix . '/' ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	// -------------------------------------------------------------------------

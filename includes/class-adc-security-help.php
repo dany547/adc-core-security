@@ -341,15 +341,16 @@ class ADC_Security_Help {
 			),
 			'disable_rest_api'       => array(
 				'title'   => __( 'Restrict REST API', 'adc-security' ),
-				'verdict' => array( 'expert', __( 'Can break the block editor, forms and shop features. Test carefully.', 'adc-security' ) ),
-				'what'    => __( 'The REST API is how the block editor, many plugins and apps read and write site data. This makes it answer only logged-in users.', 'adc-security' ),
-				'when'    => __( 'Brochure sites with no forms, shop or headless front-end, where nothing public needs the API. "Prevent user enumeration" already hides the user list, which is the main privacy concern.', 'adc-security' ),
-				'risk'    => __( 'Contact forms, WooCommerce blocks, search widgets, embeds and decoupled front-ends can stop working for visitors. Turn it off and save to undo.', 'adc-security' ),
+				'verdict' => array( 'expert', __( 'Can break contact forms and plugins that rely on public REST routes. Test carefully.', 'adc-security' ) ),
+				'what'    => __( 'The REST API is how the block editor, many plugins and apps read and write site data. This makes it answer only logged-in users, while still allowing WooCommerce cart and checkout blocks (Store API) and the plugin\'s CSP violation reports.', 'adc-security' ),
+				'when'    => __( 'Sites where visitors do not need public plugin APIs. "Prevent user enumeration" already hides the user list, which is the main privacy concern.', 'adc-security' ),
+				'risk'    => __( 'WooCommerce cart/checkout blocks and CSP reports keep working, but contact forms, search widgets, embeds and decoupled front-ends may stop working for visitors unless their route prefix is allowed. Turn it off and save to undo.', 'adc-security' ),
+				'dev'     => __( 'Use the <code>adc_security_public_rest_routes</code> filter to allow additional route prefixes for visitors (for example <code>/contact-form-7/v1</code>).', 'adc-security' ),
 			),
 			'vulnerability_feed_enabled' => array(
 				'title' => __( 'Known vulnerability feed', 'adc-security' ),
-				'what'  => __( "Once a day, compares your WordPress version and your active plugins with a free public database of published security problems (each has a code like CVE-2026-12345). Matches show on the Dashboard with the version that fixes them.\n\nOnly the WordPress version and plugin names are sent. No users, addresses or content.", 'adc-security' ),
-				'risk'    => __( 'A match does not mean you were hacked; it means an update is due. No match does not prove a plugin is safe, only that nothing is listed yet. Keep updating either way.', 'adc-security' ),
+				'what'  => __( "Once a day, compares your WordPress version and all installed plugins and themes with a free public database of published security problems (each has a code like CVE-2026-12345). Matches show on the Dashboard with the version that fixes them, and an email is sent once for each new problem.\n\nOnly the WordPress version and plugin and theme directory names (slugs) are sent. No users, addresses or content.", 'adc-security' ),
+				'risk'    => __( 'A match does not mean you were hacked; it means an update is due. No match does not prove a plugin or theme is safe, only that nothing is listed yet. Keep updating either way.', 'adc-security' ),
 			),
 			'security_headers'       => array(
 				'title'   => __( 'Security headers', 'adc-security' ),
@@ -380,7 +381,7 @@ class ADC_Security_Help {
 				'verdict' => array( 'care', __( 'Only when HTTPS works everywhere on this domain.', 'adc-security' ) ),
 				'what'    => __( 'Tells browsers to always open your site over a secure connection (HTTPS), even if someone types http:// or follows an old link. The browser remembers this for the time you set.', 'adc-security' ),
 				'when'    => __( 'Your certificate is valid and every page loads over HTTPS. Start with a short time (one day) and raise it to a year once you are sure.', 'adc-security' ),
-				'risk'    => __( "While the browser remembers it, your site cannot be opened without a working certificate, not even to fix it. \"Include subdomains\" applies the same to every subdomain, including ones on other servers.\n\n\"Preload\" asks browsers to build the rule in permanently; removing it takes months. Only tick it if you are certain.", 'adc-security' ),
+				'risk'    => __( "While the browser remembers it, your site cannot be opened without a working certificate, not even to fix it. \"Include subdomains\" applies the same to every subdomain, including ones on other servers.\n\n\"Preload\" asks browsers to build the rule in permanently; removing it takes months. Only tick it if you are certain.\n\nIf the header appears twice, the server already sends it; turn it off here or there.", 'adc-security' ),
 			),
 			'prevent_user_enumeration' => array(
 				'title'   => __( 'Prevent user enumeration', 'adc-security' ),
@@ -456,8 +457,8 @@ class ADC_Security_Help {
 			),
 			'component_health'       => array(
 				'title' => __( 'Component health scan', 'adc-security' ),
-				'what'  => __( 'Once a day, checks your active plugins for warning signs: removed from the WordPress.org directory (often for security reasons), or not updated in over two years. With the vulnerability feed on, it also lists published security problems.', 'adc-security' ),
-				'when'  => __( 'For a flagged plugin, update it if an update exists. If it was removed or abandoned, look for a maintained replacement.', 'adc-security' ),
+				'what'  => __( 'Once a day, checks all installed plugins for warning signs: removed from the WordPress.org directory (often for security reasons), or not updated in over two years. With the vulnerability feed on, it also checks WordPress and all installed plugins and themes for published security problems (sending only the WordPress version and their directory names/slugs) and emails you once for each new problem.', 'adc-security' ),
+				'when'  => __( 'For a flagged plugin or theme, update it if an update exists. If it was removed or abandoned, look for a maintained replacement.', 'adc-security' ),
 			),
 
 			'https'                  => array(

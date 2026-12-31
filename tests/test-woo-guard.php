@@ -56,6 +56,14 @@ function add_meta_box( $id, $title, $callback, $screen = null, $context = 'advan
 function wc_get_order( $id ) {
 	return isset( $GLOBALS['test_state']['orders'][ $id ] ) ? $GLOBALS['test_state']['orders'][ $id ] : false;
 }
+function wp_using_ext_object_cache() {
+	return false;
+}
+function wp_cache_delete( $key, $group ) {}
+function wp_cache_get( $key, $group ) {
+	return false;
+}
+
 function get_transient( $key ) {
 	$state = $GLOBALS['test_state']['transients'];
 	if ( ! isset( $state[ $key ] ) ) {
@@ -403,6 +411,7 @@ function WC() {
 }
 
 require_once ABSPATH . 'includes/class-adc-security-woo-rules.php';
+require_once ABSPATH . 'includes/class-adc-security-rate-limit.php';
 require_once ABSPATH . 'includes/class-adc-security-woocommerce.php';
 require_once ABSPATH . 'includes/class-adc-security-users-columns.php';
 
@@ -514,6 +523,12 @@ $_POST['adc_woo_hp'] = 'filled-by-a-bot';
 $errors              = new WP_Error();
 $woo->validate_classic_checkout( array( 'billing_email' => 'buyer@example.com' ), $errors );
 $check( 'classic honeypot blocks', in_array( 'adc_security_honeypot', $errors->get_error_codes(), true ) );
+
+$reset();
+$_POST['adc_woo_hp'] = '0';
+$errors = new WP_Error();
+$woo->validate_classic_checkout( array( 'billing_email' => 'buyer@example.com' ), $errors );
+$check( 'classic honeypot treats zero as filled', in_array( 'adc_security_honeypot', $errors->get_error_codes(), true ) );
 
 $reset();
 $errors = new WP_Error();
@@ -641,6 +656,14 @@ $_SERVER['HTTP_REFERER']       = 'https://evil.example/checkout';
 $errors                        = new WP_Error();
 $woo->validate_classic_checkout( array( 'billing_email' => 'buyer@example.com' ), $errors );
 $check( 'foreign referrer blocks', in_array( 'adc_security_referrer_mismatch', $errors->get_error_codes(), true ) );
+
+// A shop served on a second domain: the page and the request share that host.
+$_SERVER['HTTP_HOST']    = 'shop.example';
+$_SERVER['HTTP_REFERER'] = 'https://shop.example/checkout';
+$errors                  = new WP_Error();
+$woo->validate_classic_checkout( array( 'billing_email' => 'buyer@example.com' ), $errors );
+$check( 'second shop domain passes', array() === $errors->errors );
+unset( $_SERVER['HTTP_HOST'] );
 
 unset( $_SERVER['HTTP_REFERER'] );
 $errors = new WP_Error();

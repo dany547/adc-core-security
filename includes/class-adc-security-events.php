@@ -82,6 +82,11 @@ class ADC_Security_Events {
 			'captcha_failed'      => 'Captcha failed',
 			'integrity_alert'     => 'File integrity alert',
 			'virtual_patch'       => 'Firewall rule matched',
+			'firewall_settings_changed'  => 'Firewall settings changed',
+			'keys_regenerated'           => 'Security keys regenerated',
+			'keys_restored'              => 'Security keys restored',
+			'htaccess_applied'           => '.htaccess rules applied',
+			'htaccess_reverted'          => '.htaccess rules reverted',
 			'woo_checkout_blocked'       => 'WooCommerce checkout blocked',
 			'woo_checkout_flagged'       => 'WooCommerce checkout flagged',
 			'woo_registration_blocked'   => 'WooCommerce registration blocked',
@@ -107,6 +112,8 @@ class ADC_Security_Events {
 		add_action( 'deactivated_plugin', array( $this, 'on_plugin_deactivated' ), 10, 1 );
 		add_action( 'switch_theme', array( $this, 'on_theme_switched' ), 10, 1 );
 		add_action( 'update_option_' . ADC_Security_Settings::OPTION_NAME, array( $this, 'on_settings_changed' ), 10, 2 );
+		add_action( 'add_option_adc_security_firewall', array( $this, 'on_firewall_option_added' ), 10, 2 );
+		add_action( 'update_option_adc_security_firewall', array( $this, 'on_firewall_settings_changed' ), 10, 2 );
 		add_action( '_core_updated_successfully', array( $this, 'on_core_updated' ), 10, 1 );
 
 		add_action( self::CRON_HOOK, array( $this, 'prune' ) );
@@ -249,6 +256,104 @@ class ADC_Security_Events {
 			array(
 				'user_id' => get_current_user_id(),
 				'ip'      => ADC_Security_Ip::get_client_ip(),
+			)
+		);
+	}
+
+	/**
+	 * Handle initial creation of the firewall settings option.
+	 *
+	 * @param string $option    Option name.
+	 * @param mixed  $new_value Newly added option value.
+	 */
+	public function on_firewall_option_added( $option, $new_value ) {
+		$this->on_firewall_settings_changed( array(), $new_value );
+	}
+
+	/**
+	 * Log changes to firewall enabled/mode/rule settings without logging
+	 * internal bookkeeping updates (monitor_since, safe_mode, allowlist_patterns).
+	 *
+	 * @param mixed $old_value Previous adc_security_firewall option value.
+	 * @param mixed $new_value Updated adc_security_firewall option value.
+	 */
+	public function on_firewall_settings_changed( $old_value, $new_value ) {
+		$old = is_array( $old_value ) ? $old_value : array();
+		$new = is_array( $new_value ) ? $new_value : array();
+
+		$old_enabled = ! empty( $old['enabled'] ) ? 1 : 0;
+		$new_enabled = ! empty( $new['enabled'] ) ? 1 : 0;
+
+		$old_mode = isset( $old['mode'] ) && 'enforce' === $old['mode'] ? 'enforce' : 'monitor';
+		$new_mode = isset( $new['mode'] ) && 'enforce' === $new['mode'] ? 'enforce' : 'monitor';
+
+		$old_rules = isset( $old['rules'] ) && is_array( $old['rules'] ) ? $old['rules'] : array();
+		$new_rules = isset( $new['rules'] ) && is_array( $new['rules'] ) ? $new['rules'] : array();
+
+		$changed_rules = array();
+		$all_rule_ids  = array_unique( array_merge( array_keys( $old_rules ), array_keys( $new_rules ) ) );
+		$turned_off    = false;
+
+		foreach ( $all_rule_ids as $rule_id ) {
+			if ( ! is_string( $rule_id ) || '' === $rule_id ) {
+				continue;
+			}
+			$clean_id = sanitize_key( $rule_id );
+			if ( '' === $clean_id ) {
+				continue;
+			}
+			$before = isset( $old_rules[ $rule_id ] ) && is_string( $old_rules[ $rule_id ] ) ? sanitize_key( $old_rules[ $rule_id ] ) : 'off';
+			$after  = isset( $new_rules[ $rule_id ] ) && is_string( $new_rules[ $rule_id ] ) ? sanitize_key( $new_rules[ $rule_id ] ) : 'off';
+			if ( $before !== $after ) {
+				$changed_rules[ $clean_id ] = array(
+					'from' => $before,
+					'to'   => $after,
+				);
+				if ( 'off' === $after || ( 'on' === $before && 'monitor' === $after ) ) {
+					$turned_off = true;
+				}
+			}
+		}
+
+		$enabled_changed = $old_enabled !== $new_enabled;
+		$mode_changed    = $old_mode !== $new_mode;
+
+		if ( ! $enabled_changed && ! $mode_changed && empty( $changed_rules ) ) {
+			return;
+		}
+
+		if ( ( 1 === $old_enabled && 0 === $new_enabled ) || ( 'enforce' === $old_mode && 'monitor' === $new_mode ) ) {
+			$turned_off = true;
+		}
+
+		$severity = $turned_off ? self::SEVERITY_WARNING : self::SEVERITY_NOTICE;
+		$user_id  = function_exists( 'get_current_user_id' ) ? (int) get_current_user_id() : 0;
+		$username = '';
+		if ( $user_id > 0 && function_exists( 'wp_get_current_user' ) ) {
+			$user = wp_get_current_user();
+			if ( $user && isset( $user->user_login ) && is_string( $user->user_login ) ) {
+				$username = $user->user_login;
+			}
+		}
+
+		$summary = sprintf( 'enabled=%s, mode=%s', $new_enabled ? 'on' : 'off', $new_mode );
+		if ( ! empty( $changed_rules ) ) {
+			$summary .= ', rules: ' . implode( ', ', array_keys( $changed_rules ) );
+		}
+
+		self::log(
+			'firewall_settings_changed',
+			$severity,
+			array(
+				'user_id'  => $user_id,
+				'username' => $username,
+				'ip'       => class_exists( 'ADC_Security_Ip' ) ? ADC_Security_Ip::get_client_ip() : '',
+				'object'   => $summary,
+				'context'  => array(
+					'enabled'       => (bool) $new_enabled,
+					'mode'          => $new_mode,
+					'changed_rules' => $changed_rules,
+				),
 			)
 		);
 	}

@@ -413,7 +413,8 @@ class ADC_Security_Login {
 	 * @return bool
 	 */
 	private function is_ip_locked_out( $ip ) {
-		$attempts     = (int) get_transient( 'adc_bf_' . md5( self::ip_bucket_id( $ip ) ) );
+		// Read fresh: parallel failures may have reached the limit since this request first looked.
+		$attempts     = (int) ADC_Security_Rate_Limit::get_fresh_transient( 'adc_bf_' . md5( self::ip_bucket_id( $ip ) ) );
 		$max_attempts = ! empty( $this->options['bf_max_attempts'] ) ? (int) $this->options['bf_max_attempts'] : 5;
 
 		return $attempts >= $max_attempts;
@@ -444,18 +445,26 @@ class ADC_Security_Login {
 			return;
 		}
 
-		$attempts++;
 		$expiration = $lockout_duration * MINUTE_IN_SECONDS;
-
-		set_transient( $transient_name, $attempts, $expiration );
-
-		if ( $attempts === $max_attempts ) {
-			$locked_ips = get_option( 'adc_locked_ips', array() );
-			if ( ! is_array( $locked_ips ) ) {
-				$locked_ips = array();
+		// One lock per address: failures from other addresses never wait for this one.
+		$locked_out = ADC_Security_Rate_Limit::with_lock( $transient_name, static function () use ( $transient_name, $max_attempts, $expiration ) {
+			$attempts = (int) ADC_Security_Rate_Limit::get_fresh_transient( $transient_name );
+			if ( $attempts >= $max_attempts ) {
+				return false;
 			}
-			$locked_ips[ $bucket_id ] = time() + $expiration;
-			update_option( 'adc_locked_ips', $locked_ips, false );
+
+			++$attempts;
+			set_transient( $transient_name, $attempts, $expiration );
+
+			return $attempts === $max_attempts;
+		} );
+
+		if ( $locked_out ) {
+			ADC_Security_Rate_Limit::with_lock( 'adc_locked_ips', static function () use ( $bucket_id, $expiration ) {
+				$locked_ips               = self::read_locked_ips();
+				$locked_ips[ $bucket_id ] = time() + $expiration;
+				update_option( 'adc_locked_ips', $locked_ips, false );
+			} );
 
 			/**
 			 * Fires when an IP address is locked out after too many failed logins.
@@ -560,27 +569,33 @@ class ADC_Security_Login {
 	public function unblock_ip( $ip ) {
 		$bucket_id = self::ip_bucket_id( $ip );
 
-		delete_transient( 'adc_bf_' . md5( $ip ) );
-		if ( $bucket_id !== $ip ) {
-			delete_transient( 'adc_bf_' . md5( $bucket_id ) );
+		ADC_Security_Rate_Limit::with_lock( 'adc_locked_ips', static function () use ( $ip, $bucket_id ) {
+			delete_transient( 'adc_bf_' . md5( $ip ) );
+			if ( $bucket_id !== $ip ) {
+				delete_transient( 'adc_bf_' . md5( $bucket_id ) );
+			}
+
+			$locked_ips = self::read_locked_ips();
+			if ( isset( $locked_ips[ $ip ] ) || isset( $locked_ips[ $bucket_id ] ) ) {
+				unset( $locked_ips[ $ip ], $locked_ips[ $bucket_id ] );
+				update_option( 'adc_locked_ips', $locked_ips, false );
+			}
+		} );
+	}
+
+	/**
+	 * Refresh the non-autoloaded lockout list while holding its lock.
+	 *
+	 * @return array
+	 */
+	private static function read_locked_ips() {
+		wp_cache_delete( 'adc_locked_ips', 'options' );
+		$missing = wp_cache_get( 'notoptions', 'options', true );
+		if ( isset( $missing['adc_locked_ips'] ) ) {
+			wp_cache_delete( 'notoptions', 'options' );
 		}
 
 		$locked_ips = get_option( 'adc_locked_ips', array() );
-		if ( ! is_array( $locked_ips ) ) {
-			return;
-		}
-
-		$changed = false;
-		if ( isset( $locked_ips[ $ip ] ) ) {
-			unset( $locked_ips[ $ip ] );
-			$changed = true;
-		}
-		if ( $bucket_id !== $ip && isset( $locked_ips[ $bucket_id ] ) ) {
-			unset( $locked_ips[ $bucket_id ] );
-			$changed = true;
-		}
-		if ( $changed ) {
-			update_option( 'adc_locked_ips', $locked_ips, false );
-		}
+		return is_array( $locked_ips ) ? $locked_ips : array();
 	}
 }

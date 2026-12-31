@@ -514,12 +514,18 @@ class ADC_Security_Dashboard {
 	 * @param array $keys_status     Result of ADC_Security_Keys::get_status().
 	 */
 	private function render_system_card( array $htaccess_status, array $keys_status ) {
-		$logs = array_slice( ADC_Security_Logger::get_logs(), 0, 20 );
-		$php  = ADC_Security_Php_Status::assess( PHP_VERSION );
+		$logs        = array_slice( ADC_Security_Logger::get_logs(), 0, 20 );
+		$php         = ADC_Security_Php_Status::assess( PHP_VERSION );
+		$scan_notice = isset( $_GET['adc_scan_notice'] ) && is_string( $_GET['adc_scan_notice'] ) ? sanitize_key( wp_unslash( $_GET['adc_scan_notice'] ) ) : '';
 		?>
 		<div class="postbox adc-dashboard-card" id="adc-sec-system">
 			<h2 class="hndle"><span><?php esc_html_e( 'System & Integrity', 'adc-security' ); ?></span></h2>
 			<div class="inside">
+				<?php if ( 'integrity' === $scan_notice ) : ?>
+					<div class="notice notice-success inline"><p><?php esc_html_e( 'File integrity scan requested. It runs in the background and can take about half an hour; you can leave this page.', 'adc-security' ); ?></p></div>
+				<?php elseif ( 'components' === $scan_notice ) : ?>
+					<div class="notice notice-success inline"><p><?php esc_html_e( 'Component health scan requested. It runs in the background; reload this page in a moment to see updated results.', 'adc-security' ); ?></p></div>
+				<?php endif; ?>
 				<ul class="adc-dashboard-list">
 					<li><?php esc_html_e( 'WordPress', 'adc-security' ); ?>: <strong><?php echo esc_html( get_bloginfo( 'version' ) ); ?></strong></li>
 					<li><?php esc_html_e( 'PHP', 'adc-security' ); ?>: <strong><?php echo esc_html( phpversion() ); ?></strong>
@@ -576,8 +582,19 @@ class ADC_Security_Dashboard {
 						<?php $integrity = ADC_Security_Integrity::get_last_result(); ?>
 						<?php $integrity = is_array( $integrity ) ? $integrity : array(); ?>
 						<?php $issue_count = $this->integrity_issue_count( $integrity ); ?>
-						<?php $scan_state = method_exists( 'ADC_Security_Integrity', 'get_scan_state' ) ? ADC_Security_Integrity::get_scan_state() : array(); ?>
-						<?php $scan_running = is_array( $scan_state ) && isset( $scan_state['status'] ) && 'running' === $scan_state['status']; ?>
+						<?php
+						if ( method_exists( 'ADC_Security_Integrity', 'get_progress' ) ) {
+							$scan_state = ADC_Security_Integrity::get_progress();
+						} elseif ( method_exists( 'ADC_Security_Integrity', 'get_scan_state' ) ) {
+							$scan_state = ADC_Security_Integrity::get_scan_state();
+						} else {
+							$scan_state = array();
+						}
+						$scan_running       = is_array( $scan_state ) && isset( $scan_state['status'] ) && 'running' === $scan_state['status'];
+						$scan_started_at    = $scan_running && ! empty( $scan_state['started_at'] ) ? (int) $scan_state['started_at'] : 0;
+						$running_wp_version = (string) get_bloginfo( 'version' );
+						$scanned_wp_version = isset( $integrity['core_version'] ) && is_string( $integrity['core_version'] ) ? $integrity['core_version'] : '';
+						?>
 						<?php $integrity_findings = array(); ?>
 						<?php foreach ( array( 'core_findings', 'plugin_theme_findings', 'upload_findings' ) as $findings_key ) : ?>
 							<?php if ( isset( $integrity[ $findings_key ] ) && is_array( $integrity[ $findings_key ] ) ) : ?>
@@ -602,9 +619,47 @@ class ADC_Security_Dashboard {
 								</strong>
 								<span class="description">(<?php echo esc_html( human_time_diff( $integrity['completed_at'] ) ); ?> <?php esc_html_e( 'ago', 'adc-security' ); ?>)</span>
 							<?php endif; ?>
+							<?php if ( ! $scan_running && method_exists( 'ADC_Security_Integrity', 'request_scan' ) ) : ?>
+								<?php $this->render_scan_now_form( 'integrity', __( 'file integrity scan', 'adc-security' ) ); ?>
+							<?php endif; ?>
 							<?php ADC_Security_Help::render_button( 'file_integrity' ); ?>
+							<?php if ( $scan_running ) : ?>
+								<span class="description adc-dashboard-note">
+									<?php
+									if ( $scan_started_at > 0 ) {
+										/* translators: %s: human-readable elapsed time since the scan started */
+										printf(
+											esc_html__( 'Scan in progress, started %s ago. It runs in the background and can take about half an hour; you can leave this page.', 'adc-security' ),
+											esc_html( human_time_diff( $scan_started_at ) )
+										);
+									} else {
+										esc_html_e( 'Scan in progress. It runs in the background and can take about half an hour; you can leave this page.', 'adc-security' );
+									}
+									$scan_stages = array(
+										'core'       => __( 'Now checking: WordPress files.', 'adc-security' ),
+										'core_added' => __( 'Now checking: files added to WordPress folders.', 'adc-security' ),
+										'plugins'    => __( 'Now checking: plugins.', 'adc-security' ),
+										'uploads'    => __( 'Now checking: uploads.', 'adc-security' ),
+									);
+									if ( isset( $scan_state['stage'], $scan_stages[ $scan_state['stage'] ] ) ) {
+										echo ' ' . esc_html( $scan_stages[ $scan_state['stage'] ] );
+									}
+									?>
+								</span>
+							<?php endif; ?>
+							<?php if ( ! empty( $integrity['completed_at'] ) && '' !== $scanned_wp_version && $scanned_wp_version !== $running_wp_version ) : ?>
+								<span class="adc-dashboard-warning adc-dashboard-note">
+									<?php
+									/* translators: %s: WordPress version of the previous scan */
+									printf( esc_html__( 'This result is from WordPress %s; a new scan is due.', 'adc-security' ), esc_html( $scanned_wp_version ) );
+									?>
+								</span>
+							<?php endif; ?>
 							<?php if ( ! empty( $integrity['completed_at'] ) && isset( $integrity['core_checked'] ) && false === $integrity['core_checked'] ) : ?>
 								<span class="adc-dashboard-warning adc-dashboard-note"><?php esc_html_e( 'The last scan could not check core files.', 'adc-security' ); ?></span>
+							<?php endif; ?>
+							<?php if ( ! empty( $integrity['incomplete'] ) ) : ?>
+								<span class="adc-dashboard-warning adc-dashboard-note"><?php esc_html_e( 'The last scan stopped repeatedly on some files and skipped them, so this result is not complete.', 'adc-security' ); ?></span>
 							<?php endif; ?>
 							<?php if ( ! isset( $integrity['themes_checked'] ) || false === $integrity['themes_checked'] ) : ?>
 								<span class="description adc-dashboard-note"><?php esc_html_e( 'Themes are not checked.', 'adc-security' ); ?></span>
@@ -654,33 +709,47 @@ class ADC_Security_Dashboard {
 										: esc_html( sprintf( _n( '%d component flagged', '%d components flagged', count( $vuln_findings ), 'adc-security' ), count( $vuln_findings ) ) );
 									?>
 								</strong>
-								<?php if ( ! empty( $vuln_findings ) ) : ?>
-									<ul class="adc-dashboard-sublist">
-										<?php foreach ( array_slice( $vuln_findings, 0, 10 ) as $finding ) : ?>
-											<?php
-											$issue  = isset( $finding['issue'] ) ? (string) $finding['issue'] : '';
-											$detail = isset( $finding['detail'] ) ? (string) $finding['detail'] : '';
-											if ( '' === $detail && 'closed' === $issue ) {
-												$detail = __( 'Closed on WordPress.org; no updates or security fixes are available.', 'adc-security' );
-											}
-											?>
-											<li>
-												<strong><?php echo esc_html( isset( $finding['component'] ) ? $finding['component'] : ( isset( $finding['plugin'] ) ? $finding['plugin'] : '' ) ); ?></strong>
-												<?php echo esc_html( $detail ); ?>
-											</li>
-										<?php endforeach; ?>
-										<?php if ( count( $vuln_findings ) > 10 ) : ?>
-											<li>
-												<?php
-												/* translators: %d: number of additional findings not shown */
-												printf( esc_html__( 'and %d more.', 'adc-security' ), count( $vuln_findings ) - 10 );
-												?>
-											</li>
-										<?php endif; ?>
-									</ul>
-								<?php endif; ?>
+								<span class="description">(<?php echo esc_html( human_time_diff( $vulns['scanned_at'] ) ); ?> <?php esc_html_e( 'ago', 'adc-security' ); ?>)</span>
+							<?php endif; ?>
+							<?php if ( method_exists( 'ADC_Security_Vulnerabilities', 'request_scan' ) ) : ?>
+								<?php $this->render_scan_now_form( 'components', __( 'component health scan', 'adc-security' ) ); ?>
 							<?php endif; ?>
 							<?php ADC_Security_Help::render_button( 'component_health' ); ?>
+							<?php if ( ! empty( $vulns['scanned_at'] ) && ! empty( $vuln_findings ) ) : ?>
+								<ul class="adc-dashboard-sublist">
+									<?php foreach ( array_slice( $vuln_findings, 0, 10 ) as $finding ) : ?>
+										<?php
+										$issue  = isset( $finding['issue'] ) ? (string) $finding['issue'] : '';
+										$detail = isset( $finding['detail'] ) ? (string) $finding['detail'] : '';
+										if ( '' === $detail && 'closed' === $issue ) {
+											$detail = __( 'Closed on WordPress.org; no updates or security fixes are available.', 'adc-security' );
+										}
+										$meta_tags = array();
+										if ( isset( $finding['type'] ) && 'theme' === $finding['type'] ) {
+											$meta_tags[] = __( 'theme', 'adc-security' );
+										}
+										if ( isset( $finding['active'] ) && ! $finding['active'] ) {
+											$meta_tags[] = __( 'inactive', 'adc-security' );
+										}
+										?>
+										<li>
+											<strong><?php echo esc_html( isset( $finding['component'] ) ? $finding['component'] : ( isset( $finding['plugin'] ) ? $finding['plugin'] : '' ) ); ?></strong>
+											<?php if ( ! empty( $meta_tags ) ) : ?>
+												<span class="description">(<?php echo esc_html( implode( ', ', $meta_tags ) ); ?>)</span>
+											<?php endif; ?>
+											<?php echo esc_html( $detail ); ?>
+										</li>
+									<?php endforeach; ?>
+									<?php if ( count( $vuln_findings ) > 10 ) : ?>
+										<li>
+											<?php
+											/* translators: %d: number of additional findings not shown */
+											printf( esc_html__( 'and %d more.', 'adc-security' ), count( $vuln_findings ) - 10 );
+											?>
+										</li>
+									<?php endif; ?>
+								</ul>
+							<?php endif; ?>
 						</li>
 					<?php endif; ?>
 				</ul>
@@ -714,6 +783,25 @@ class ADC_Security_Dashboard {
 				<?php endif; ?>
 			</div>
 		</div>
+		<?php
+	}
+
+	/**
+	 * Render an inline "Scan now" admin-post form for a background scan.
+	 *
+	 * @param string $scan  Scan identifier ('integrity' or 'components').
+	 * @param string $label Accessible label describing the scan.
+	 */
+	private function render_scan_now_form( $scan, $label ) {
+		?>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="adc-inline adc-scan-form">
+			<input type="hidden" name="action" value="adc_security_scan_now">
+			<input type="hidden" name="scan" value="<?php echo esc_attr( $scan ); ?>">
+			<?php wp_nonce_field( 'adc_security_scan_now', 'adc_security_scan_nonce' ); ?>
+			<button type="submit" class="button button-small button-secondary">
+				<?php esc_html_e( 'Scan now', 'adc-security' ); ?><span class="screen-reader-text">: <?php echo esc_html( $label ); ?></span>
+			</button>
+		</form>
 		<?php
 	}
 

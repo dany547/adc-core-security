@@ -89,6 +89,14 @@ function esc_attr( $text ) {
 	return htmlspecialchars( (string) $text, ENT_QUOTES, 'UTF-8' );
 }
 
+function wp_nonce_field( $action = -1, $name = '_wpnonce', $referer = true, $display = true ) {
+	$field = '<input type="hidden" name="' . esc_attr( $name ) . '" value="nonce-' . esc_attr( $action ) . '" />';
+	if ( $display ) {
+		echo $field;
+	}
+	return $field;
+}
+
 function wp_kses_post( $text ) {
 	return $text;
 }
@@ -584,7 +592,7 @@ if ( ! $insert || 42 !== (int) $insert['data']['user_id'] || '203.0.113.9' !== $
 // --- Dashboard integrity findings, running state, closed plugins and points ---
 
 $test_logs = array();
-$test_integrity_state = array( 'status' => 'running' );
+$test_integrity_state = array( 'status' => 'running', 'started_at' => time() - 300 );
 $integrity_findings = array(
 	array( 'path' => 'wp-content/uploads/<b>x</b>.php', 'reason' => 'bad<tag>' ),
 );
@@ -596,6 +604,7 @@ for ( $i = 1; $i <= 24; $i++ ) {
 }
 $test_integrity_result = array(
 	'completed_at'          => time() - 3600,
+	'core_version'          => '5.9',
 	'core_findings'         => $integrity_findings,
 	'plugin_theme_findings' => array(),
 	'upload_findings'       => array(),
@@ -606,13 +615,16 @@ $test_integrity_result = array(
 $test_vulns_result = array(
 	'scanned_at' => time() - 100,
 	'findings'   => array(
-		array( 'component' => 'Closed Plugin', 'issue' => 'closed', 'detail' => 'Closed on WordPress.org.' ),
+		array( 'component' => 'Closed Plugin', 'issue' => 'closed', 'detail' => 'Closed on WordPress.org.', 'type' => 'plugin', 'active' => false ),
+		array( 'component' => 'Old Theme', 'issue' => 'vulnerable', 'detail' => 'CVE-2026-0001 — fixed in a newer release.', 'type' => 'theme', 'active' => false ),
 	),
 );
 
 $dashboard = ( new ReflectionClass( 'ADC_Security_Dashboard' ) )->newInstanceWithoutConstructor();
 $render_system_card = new ReflectionMethod( 'ADC_Security_Dashboard', 'render_system_card' );
-$render_system_card->setAccessible( true );
+if ( PHP_VERSION_ID < 80100 ) {
+	$render_system_card->setAccessible( true );
+}
 ob_start();
 $render_system_card->invoke( $dashboard, array( 'managed' => true, 'drift' => false ), array( 'has_backup' => false ) );
 $card = ob_get_clean();
@@ -620,8 +632,11 @@ $card = ob_get_clean();
 if ( false === strpos( $card, 'id="adc-sec-system"' ) ) {
 	$fail( 'System card is missing its anchor id.' );
 }
-if ( false === strpos( $card, 'Scan running' ) ) {
-	$fail( 'Dashboard does not show that an integrity scan is running.' );
+if ( false === strpos( $card, 'Scan running' ) || false === strpos( $card, 'Scan in progress, started 1 hour ago. It runs in the background and can take about half an hour; you can leave this page.' ) ) {
+	$fail( 'Dashboard does not show that an integrity scan is running with its progress note.' );
+}
+if ( false === strpos( $card, 'This result is from WordPress 5.9; a new scan is due.' ) ) {
+	$fail( 'Dashboard does not warn when integrity result core_version differs from running WordPress.' );
 }
 if ( false === strpos( $card, 'could not check core files' ) ) {
 	$fail( 'Dashboard does not show that the last scan could not check core files.' );
@@ -635,12 +650,17 @@ if ( false === strpos( $card, 'wp-admin/finding-1.php' ) || false !== strpos( $c
 if ( false === strpos( $card, 'wp-content/uploads/&lt;b&gt;x&lt;/b&gt;.php' ) || false !== strpos( $card, 'bad<tag>' ) || false === strpos( $card, 'bad&lt;tag&gt;' ) ) {
 	$fail( 'Integrity findings were not escaped.' );
 }
-if ( false === strpos( $card, 'Closed Plugin' ) || false === strpos( $card, 'Closed on WordPress.org.' ) ) {
-	$fail( 'Closed plugins were not listed on the dashboard.' );
+if ( false === strpos( $card, 'Closed Plugin' ) || false === strpos( $card, '(inactive)' ) || false === strpos( $card, 'Closed on WordPress.org.' ) ) {
+	$fail( 'Closed/inactive plugins were not listed with inactive label on the dashboard.' );
+}
+if ( false === strpos( $card, 'Old Theme' ) || false === strpos( $card, '(theme, inactive)' ) ) {
+	$fail( 'Inactive theme finding did not display theme and inactive labels.' );
 }
 
 $render_step = new ReflectionMethod( 'ADC_Security_Dashboard', 'render_step' );
-$render_step->setAccessible( true );
+if ( PHP_VERSION_ID < 80100 ) {
+	$render_step->setAccessible( true );
+}
 ob_start();
 $render_step->invoke(
 	$dashboard,

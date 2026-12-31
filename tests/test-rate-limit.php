@@ -34,6 +34,14 @@ $GLOBALS['test_rl_state'] = array(
 function get_option( $name, $default = false ) {
 	return array_key_exists( $name, $GLOBALS['test_rl_state']['options'] ) ? $GLOBALS['test_rl_state']['options'][ $name ] : $default;
 }
+function wp_using_ext_object_cache() {
+	return false;
+}
+function wp_cache_delete( $key, $group ) {}
+function wp_cache_get( $key, $group ) {
+	return false;
+}
+
 function get_transient( $key ) {
 	$state = $GLOBALS['test_rl_state']['transients'];
 	if ( ! isset( $state[ $key ] ) ) {

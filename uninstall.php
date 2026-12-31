@@ -28,6 +28,8 @@ $adc_security_uninstall_site = static function () use ( $wpdb ) {
 		'adc_security_integrity_state',
 		'adc_security_integrity_result',
 		'adc_security_vuln_result',
+		'adc_security_vuln_alerted',
+		'adc_security_proxy_state',
 		'adc_security_cron_last_run',
 		'adc_security_csp_reports',
 		'adc_security_csp_scan',
@@ -86,7 +88,9 @@ $adc_security_uninstall_site = static function () use ( $wpdb ) {
 		'adc_security_prune_events',
 		'adc_security_integrity_scan',
 		'adc_security_integrity_tick',
+		'adc_security_integrity_after_update',
 		'adc_security_vuln_scan',
+		'adc_security_vuln_scan_now',
 	);
 	foreach ( $cron_hooks as $hook ) {
 		wp_clear_scheduled_hook( $hook );

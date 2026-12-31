@@ -235,7 +235,9 @@ if ( 'overview' !== $check_by_id( $scan_checks, 'integrity_clean' )['tab'] || 'o
 // Headline and grade share the same thresholds (75 is B, 74 is C; 60 is C, 59 is D).
 $dashboard = ( new ReflectionClass( 'ADC_Security_Dashboard' ) )->newInstanceWithoutConstructor();
 $headline  = new ReflectionMethod( 'ADC_Security_Dashboard', 'score_headline' );
-$headline->setAccessible( true );
+if ( PHP_VERSION_ID < 80100 ) {
+	$headline->setAccessible( true );
+}
 if ( $headline->invoke( $dashboard, 74 ) === $headline->invoke( $dashboard, 75 ) ) {
 	$fail( 'Headline uses a different threshold from the grade at 74/75.' );
 }

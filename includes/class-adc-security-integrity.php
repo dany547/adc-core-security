@@ -24,10 +24,12 @@ class ADC_Security_Integrity {
 
 	const WEEKLY_HOOK    = 'adc_security_integrity_scan';
 	const TICK_HOOK       = 'adc_security_integrity_tick';
+	const AFTER_UPDATE_HOOK = 'adc_security_integrity_after_update';
 	const STATE_OPTION    = 'adc_security_integrity_state';
 	const RESULT_OPTION   = 'adc_security_integrity_result';
-	const FILES_PER_TICK   = 400;
-	const PACKAGES_PER_TICK = 5;
+	const FILES_PER_TICK   = 2000; // Upper bound; TIME_BUDGET_SEC stops slower servers earlier.
+	const PACKAGES_PER_TICK = 25;
+	const MAX_TICK_TRIES   = 3;
 	const TIME_BUDGET_SEC  = 4;
 	const CHECKSUM_CACHE_TTL = DAY_IN_SECONDS;
 	const STATE_SCHEMA = 1;
@@ -53,8 +55,10 @@ class ADC_Security_Integrity {
 
 	public function __construct() {
 		add_filter( 'cron_schedules', array( $this, 'register_weekly_schedule' ) ); // phpcs:ignore WordPress.WP.CronInterval.CronSchedulesInterval
-		add_action( self::WEEKLY_HOOK, array( $this, 'start_scan' ) );
+		add_action( self::WEEKLY_HOOK, array( self::class, 'start_scan' ), 10, 0 );
 		add_action( self::TICK_HOOK, array( $this, 'run_tick' ) );
+		add_action( 'upgrader_process_complete', array( self::class, 'schedule_after_update' ), 10, 2 );
+		add_action( self::AFTER_UPDATE_HOOK, array( self::class, 'restart_after_update' ) );
 
 		if ( ! wp_next_scheduled( self::WEEKLY_HOOK ) ) {
 			wp_schedule_event( time() + HOUR_IN_SECONDS, 'weekly', self::WEEKLY_HOOK );
@@ -77,10 +81,42 @@ class ADC_Security_Integrity {
 		return $schedules;
 	}
 
+	public static function request_scan(): void {
+		self::start_scan( false, time() );
+		spawn_cron();
+	}
+
 	/**
-	 * Kick off a fresh scan pass (called weekly, or on demand from the admin UI).
+	 * Queue one restart for a batch of core or plugin updates.
+	 *
+	 * @param WP_Upgrader $upgrader Upgrader instance.
+	 * @param array       $options  Update action and component type.
 	 */
-	public function start_scan() {
+	public static function schedule_after_update( $upgrader, $options ): void {
+		if ( 'update' === ( $options['action'] ?? '' )
+			&& in_array( $options['type'] ?? '', array( 'core', 'plugin' ), true )
+			&& ! wp_next_scheduled( self::AFTER_UPDATE_HOOK ) ) {
+			wp_schedule_single_event( time() + 5 * MINUTE_IN_SECONDS, self::AFTER_UPDATE_HOOK );
+		}
+	}
+
+	public static function restart_after_update(): void {
+		self::start_scan( true, time() );
+	}
+
+	public static function clear_schedules(): void {
+		wp_clear_scheduled_hook( self::WEEKLY_HOOK );
+		wp_clear_scheduled_hook( self::TICK_HOOK );
+		wp_clear_scheduled_hook( self::AFTER_UPDATE_HOOK );
+	}
+
+	/**
+	 * Kick off a scan pass or resume a current one unless its files changed.
+	 *
+	 * @param bool     $restart Whether to discard a partial scan after an update.
+	 * @param int|null $when    When the first tick should be due.
+	 */
+	public static function start_scan( $restart = false, $when = null ) {
 		$state = get_option(
 			self::STATE_OPTION,
 			array(
@@ -88,9 +124,9 @@ class ADC_Security_Integrity {
 			)
 		);
 
-		if ( 'running' === ( $state['status'] ?? '' ) && $this->is_current_state( $state ) ) {
+		if ( ! $restart && 'running' === ( $state['status'] ?? '' ) && self::is_current_state( $state ) ) {
 			// A pass is already in progress; let it finish, even if its tick was lost.
-			$this->schedule_tick();
+			self::schedule_tick( $when );
 			return;
 		}
 
@@ -117,10 +153,10 @@ class ADC_Security_Integrity {
 			ADC_Security_Cron_Health::record( self::WEEKLY_HOOK );
 		}
 
-		$this->schedule_tick();
+		self::schedule_tick( $when );
 	}
 
-	private function is_current_state( array $state ) {
+	private static function is_current_state( array $state ) {
 		global $wp_version;
 		return self::STATE_SCHEMA === ( $state['schema'] ?? null )
 			&& isset( $state['core_offset'] )
@@ -137,10 +173,21 @@ class ADC_Security_Integrity {
 			return;
 		}
 
-		if ( ! $this->is_current_state( $state ) ) {
-			$this->start_scan();
+		if ( ! self::is_current_state( $state ) ) {
+			self::start_scan();
 			return;
 		}
+
+		// Queue a retry and count the attempt before working: if PHP dies in this
+		// tick, the scan continues, and work that keeps failing is skipped.
+		$tries = (int) ( $state['tries'] ?? 0 );
+		if ( $tries >= self::MAX_TICK_TRIES ) {
+			$state = $this->skip_failed_work( $state );
+			$tries = 0;
+		}
+		$state['tries'] = $tries + 1;
+		update_option( self::STATE_OPTION, $state, false );
+		self::schedule_tick( time() + 5 * MINUTE_IN_SECONDS );
 
 		$deadline = microtime( true ) + self::TIME_BUDGET_SEC;
 
@@ -152,19 +199,62 @@ class ADC_Security_Integrity {
 			$state = $this->tick_uploads_scan( $state, $deadline );
 		}
 
+		$state['tries'] = 0;
 		if ( 'done' === $state['stage'] ) {
+			wp_clear_scheduled_hook( self::TICK_HOOK );
 			$this->finalize( $state );
 			return;
 		}
 
 		update_option( self::STATE_OPTION, $state, false );
-		$this->schedule_tick();
+		// Under a minute, so a once-a-minute server cron never skips a turn.
+		self::schedule_tick( time() + 45 );
 	}
 
-	private function schedule_tick() {
-		if ( ! wp_next_scheduled( self::TICK_HOOK ) ) {
-			wp_schedule_single_event( time() + 60, self::TICK_HOOK );
+	/**
+	 * After a tick died, save each finished item, so the item that kills the
+	 * scan ends up first in the queue and only that one is skipped.
+	 *
+	 * @param array $state Current scan state.
+	 */
+	private static function save_retry_progress( array $state ) {
+		if ( ( $state['tries'] ?? 0 ) > 1 ) {
+			update_option( self::STATE_OPTION, $state, false );
 		}
+	}
+
+	/**
+	 * Step over the work that ended several ticks in a row before they finished.
+	 *
+	 * @param array $state Current scan state.
+	 * @return array State pointing at the next piece of work.
+	 */
+	private function skip_failed_work( array $state ) {
+		$state['incomplete'] = true;
+		if ( 'plugins' === $state['stage'] && ! empty( $state['queue'] ) ) {
+			array_shift( $state['queue'] );
+		} elseif ( 'uploads' === $state['stage'] && ! empty( $state['queue'] ) ) {
+			array_pop( $state['queue'] );
+		} elseif ( 'plugins' === $state['stage'] ) {
+			$state['stage'] = 'uploads';
+		} elseif ( 'uploads' === $state['stage'] ) {
+			$state['stage'] = 'done';
+		} else {
+			$state['stage'] = 'plugins'; // Core coverage stays false.
+			$state['queue'] = array();
+		}
+		return $state;
+	}
+
+	private static function schedule_tick( $when = null ) {
+		$next = wp_next_scheduled( self::TICK_HOOK );
+		if ( false !== $next ) {
+			if ( null === $when || $next <= $when ) {
+				return;
+			}
+			wp_unschedule_event( $next, self::TICK_HOOK );
+		}
+		wp_schedule_single_event( $when ?? time() + 45, self::TICK_HOOK );
 	}
 
 	// -------------------------------------------------------------------------
@@ -280,6 +370,7 @@ class ADC_Security_Integrity {
 		if ( empty( $state['queue_built'] ) ) {
 			$state['queue']       = $this->build_plugin_queue();
 			$state['queue_built'] = true;
+			update_option( self::STATE_OPTION, $state, false );
 		}
 
 		$processed = 0;
@@ -290,6 +381,7 @@ class ADC_Security_Integrity {
 
 			array_shift( $state['queue'] );
 			++$processed;
+			self::save_retry_progress( $state );
 		}
 
 		$state['stage']       = 'uploads';
@@ -414,6 +506,7 @@ class ADC_Security_Integrity {
 		if ( empty( $state['queue'] ) && empty( $state['queue_built'] ) ) {
 			$state['queue']       = array_reverse( $this->find_php_files_in_uploads() );
 			$state['queue_built'] = true;
+			update_option( self::STATE_OPTION, $state, false );
 		}
 
 		$processed = 0;
@@ -425,6 +518,7 @@ class ADC_Security_Integrity {
 			$path = array_pop( $state['queue'] );
 			$this->scan_file_for_suspicious_content( $path, $state );
 			++$processed;
+			self::save_retry_progress( $state );
 		}
 
 		$state['stage'] = 'done';
@@ -574,11 +668,13 @@ class ADC_Security_Integrity {
 
 		$result = array(
 			'completed_at'          => time(),
+			'core_version'          => $state['core_version'],
 			'core_findings'         => $state['core_findings'],
 			'plugin_theme_findings' => $state['plugin_theme_findings'],
 			'upload_findings'       => $state['upload_findings'],
 			'core_checked'          => $state['core_checked'],
 			'themes_checked'        => false,
+			'incomplete'            => ! empty( $state['incomplete'] ),
 		);
 
 		if ( ! empty( $state['overflow_count'] ) ) {
@@ -612,7 +708,9 @@ class ADC_Security_Integrity {
 		$admin_email = get_option( 'admin_email' );
 		$count       = self::count_findings( $result );
 
-		if ( 0 === $count ) {
+		if ( 0 === $count && ! empty( $result['incomplete'] ) ) {
+			$message = __( 'The latest file integrity scan could not check all files. It reported no findings in the files it checked, which does not mean earlier problems are solved.', 'adc-security' );
+		} elseif ( 0 === $count ) {
 			$message = __( 'The latest file integrity scan reported no findings. Review the System & Integrity dashboard card for scan coverage.', 'adc-security' );
 		} else {
 			$message = sprintf(
@@ -620,6 +718,23 @@ class ADC_Security_Integrity {
 				__( 'ADC Security found %d file integrity issue(s) on your site. Review the System & Integrity dashboard card for details.', 'adc-security' ),
 				$count
 			);
+			$findings = array_slice( array_merge( $result['core_findings'], $result['plugin_theme_findings'], $result['upload_findings'] ), 0, 20 );
+			$kinds    = array(
+				'missing'  => __( 'missing', 'adc-security' ),
+				'modified' => __( 'modified', 'adc-security' ),
+				'added'    => __( 'added', 'adc-security' ),
+				'php-file' => __( 'PHP-like file in uploads', 'adc-security' ),
+			);
+			$message .= "\n";
+			foreach ( $findings as $finding ) {
+				$kind = $finding['reason'] ?? $finding['pattern'];
+				$message .= "\n" . sprintf(
+					/* translators: 1: file path, 2: kind of integrity finding. */
+					__( '%1$s — %2$s', 'adc-security' ),
+					$finding['path'],
+					$kinds[ $kind ] ?? $kind
+				);
+			}
 		}
 
 		wp_mail( $admin_email, __( 'ADC Security: file integrity alert', 'adc-security' ), $message );
@@ -633,6 +748,7 @@ class ADC_Security_Integrity {
 			self::RESULT_OPTION,
 			array(
 				'completed_at'          => 0,
+				'core_version'          => '',
 				'core_findings'         => array(),
 				'plugin_theme_findings' => array(),
 				'upload_findings'       => array(),
@@ -643,7 +759,23 @@ class ADC_Security_Integrity {
 	}
 
 	/**
-	 * @return array Current scan state (for the admin UI to show progress).
+	 * @return array{status:'idle'|'running',stage:string,started_at:int} Public scan progress.
+	 */
+	public static function get_progress(): array {
+		$state = self::get_scan_state();
+		if ( 'running' === ( $state['status'] ?? '' ) && ! wp_next_scheduled( self::TICK_HOOK ) ) {
+			// Every tick queues its successor first, so a missing one was lost: resume.
+			self::schedule_tick( time() );
+		}
+		return array(
+			'status'     => 'running' === ( $state['status'] ?? '' ) ? 'running' : 'idle',
+			'stage'      => (string) ( $state['stage'] ?? '' ),
+			'started_at' => (int) ( $state['started_at'] ?? 0 ),
+		);
+	}
+
+	/**
+	 * @return array Current scan state.
 	 */
 	public static function get_scan_state() {
 		return get_option( self::STATE_OPTION, array( 'status' => 'idle' ) );

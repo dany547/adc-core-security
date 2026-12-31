@@ -201,7 +201,7 @@ class ADC_Security_Firewall_Admin {
 			}
 		}
 		?>
-		<?php self::render_at_a_glance( $options, $rules, $statuses ); ?>
+		<?php self::render_at_a_glance( $options, $rules, $statuses, $reliable ); ?>
 
 		<div class="adc-admin-panel adc-fw adc-fw-matches">
 			<h2 class="adc-no-top-margin">Recent matches</h2>
@@ -344,8 +344,9 @@ class ADC_Security_Firewall_Admin {
 	 * @param array $options  Firewall options.
 	 * @param array $rules    Registry rules.
 	 * @param array $statuses Effective status per rule id.
+	 * @param bool  $reliable Whether the visitor IP can be trusted.
 	 */
-	private static function render_at_a_glance( array $options, array $rules, array $statuses = array() ) {
+	private static function render_at_a_glance( array $options, array $rules, array $statuses, $reliable ) {
 		$enabled     = ! empty( $options['enabled'] );
 		$mode        = isset( $options['mode'] ) && 'enforce' === $options['mode'] ? 'enforce' : 'monitor';
 		$safe        = isset( $options['safe_mode'] ) && is_array( $options['safe_mode'] ) ? $options['safe_mode'] : array();
@@ -553,9 +554,9 @@ class ADC_Security_Firewall_Admin {
 				</table>
 			</div>
 
-			<?php if ( ! ADC_Security_Ip::is_client_ip_reliable() ) : ?>
+			<?php if ( ! $reliable ) : ?>
 				<div class="notice notice-warning inline">
-					<p>Your site seems to be behind a CDN or proxy (for example Cloudflare), but the trusted proxy setting is empty or does not match it. Until it is set correctly, limits and lockouts may treat all visitors as one person, so the firewall runs the IP-based rules in Log only mode. <a href="<?php echo esc_url( self::tab_url( 'login' ) ); ?>">Set the proxy header in Login Security.</a></p>
+					<p>The firewall cannot reliably identify individual visitors, so it runs the IP-based rules in Log only mode. If the site is behind a CDN or proxy, check the trusted proxy settings. <a href="<?php echo esc_url( self::tab_url( 'login' ) ); ?>">Set the proxy header in Login Security.</a></p>
 				</div>
 			<?php endif; ?>
 		</div>

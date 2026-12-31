@@ -481,8 +481,8 @@ class ADC_Security_Csp_Reports {
 	}
 
 	/**
-	 * Per-IP token bucket. Uses the shared refill calculation from
-	 * ADC_Security_Rate_Limit so the arithmetic matches the other buckets.
+	 * Per-address token bucket. Keep the existing per-address key rather than
+	 * moving IPv6 reports to the shared limiter's /64 buckets.
 	 *
 	 * @return bool True if this report may be processed.
 	 */
@@ -490,30 +490,18 @@ class ADC_Security_Csp_Reports {
 		$ip  = ADC_Security_Ip::get_client_ip();
 		$key = 'adc_rl_csp_report_' . md5( '' !== $ip ? $ip : 'unknown' );
 
-		$now    = microtime( true );
-		$bucket = get_transient( $key );
-		if ( ! is_array( $bucket ) || ! isset( $bucket['tokens'], $bucket['updated'] ) ) {
-			$bucket = array(
-				'tokens'  => self::RATE_CAPACITY,
-				'updated' => $now,
-			);
+		$step = ADC_Security_Rate_Limit::step( get_transient( $key ), microtime( true ), self::RATE_CAPACITY, self::RATE_REFILL_SECS );
+		if ( ! $step['allowed'] ) {
+			return false;
 		}
 
-		$bucket['tokens']  = ADC_Security_Rate_Limit::refill(
-			$bucket['tokens'],
-			max( 0, $now - $bucket['updated'] ),
-			self::RATE_CAPACITY,
-			self::RATE_REFILL_SECS
-		);
-		$bucket['updated'] = $now;
+		return ADC_Security_Rate_Limit::with_lock( $key, static function () use ( $key ) {
+			$step = ADC_Security_Rate_Limit::step( ADC_Security_Rate_Limit::get_fresh_transient( $key ), microtime( true ), self::RATE_CAPACITY, self::RATE_REFILL_SECS );
+			if ( $step['allowed'] ) {
+				set_transient( $key, $step['bucket'], self::RATE_CAPACITY * self::RATE_REFILL_SECS );
+			}
 
-		$allowed = $bucket['tokens'] >= 1;
-		if ( $allowed ) {
-			$bucket['tokens'] -= 1;
-		}
-
-		set_transient( $key, $bucket, self::RATE_CAPACITY * self::RATE_REFILL_SECS );
-
-		return $allowed;
+			return $step['allowed'];
+		} );
 	}
 }

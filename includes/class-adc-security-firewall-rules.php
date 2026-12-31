@@ -168,6 +168,7 @@ class ADC_Security_Firewall_Rules {
 		$this->maybe_migrate();
 
 		add_filter( 'site_status_tests', array( $this, 'add_site_health_test' ) );
+		add_action( 'admin_init', array( 'ADC_Security_Ip', 'learn_proxy_state' ) );
 
 		if ( self::kill_switch() ) {
 			return;
@@ -261,10 +262,8 @@ class ADC_Security_Firewall_Rules {
 	 * Options for registry status and engine decisions: the stored options plus
 	 * the request's IP trust state. Never saved back to the database.
 	 *
-	 * Limit: IP reliability is evaluated per request from forwarding headers to
-	 * protect sites behind an unconfigured CDN/proxy from blocking all visitors
-	 * as one IP. Because a direct visitor can supply a forwarding header, this
-	 * downgrade is request-scoped only and is never persisted to monitor_since.
+	 * IP reliability uses the proxy state learned in wp-admin and the current
+	 * connection. This downgrade is never persisted to monitor_since.
 	 *
 	 * @param array|null $options Options to start from (defaults to the current request's options).
 	 * @return array
@@ -629,9 +628,12 @@ class ADC_Security_Firewall_Rules {
 
 			$trip_key = self::PROBE_TRIP_TRANSIENT . md5( $bucket );
 
+			$hits = null;
 			if ( ! get_transient( $trip_key ) ) {
-				$hits = $this->record_probe_hit( $bucket );
+				$hits = $this->record_probe_hit( $bucket, $trip_key );
+			}
 
+			if ( null !== $hits ) {
 				if ( $hits < self::PROBE_THRESHOLD ) {
 					$this->log_throttled(
 						self::RULE_PROBE,
@@ -643,8 +645,6 @@ class ADC_Security_Firewall_Rules {
 					);
 					return;
 				}
-
-				set_transient( $trip_key, 1, self::PROBE_RETRY_AFTER );
 
 				$this->log_throttled(
 					self::RULE_PROBE,
@@ -779,9 +779,9 @@ class ADC_Security_Firewall_Rules {
 	 * @param int    $max_stamps Maximum timestamps kept in the transient.
 	 * @return int Hits inside the window, including this one.
 	 */
-	private function record_window_hit( $key, $window, $threshold, $max_stamps ) {
+	private static function record_window_hit( $key, $window, $threshold, $max_stamps ) {
 		$now    = time();
-		$stamps = get_transient( $key );
+		$stamps = ADC_Security_Rate_Limit::get_fresh_transient( $key );
 		$stamps = is_array( $stamps ) ? $stamps : array();
 
 		$stamps[] = $now;
@@ -807,16 +807,25 @@ class ADC_Security_Firewall_Rules {
 	/**
 	 * Add one probe 404 to the bucket's sliding window.
 	 *
-	 * @param string $bucket Client IP bucket id (from ADC_Security_Ip::bucket_id()).
-	 * @return int Probe 404s from this bucket in the window, including this one. The window is cleared when the threshold is reached.
+	 * @param string $bucket   Client IP bucket id (from ADC_Security_Ip::bucket_id()).
+	 * @param string $trip_key Transient key for an already tripped bucket.
+	 * @return int|null Probe count including this hit, or null if already tripped.
 	 */
-	private function record_probe_hit( $bucket ) {
-		return $this->record_window_hit(
-			self::PROBE_HITS_TRANSIENT . md5( (string) $bucket ),
-			self::PROBE_WINDOW,
-			self::PROBE_THRESHOLD,
-			self::PROBE_MAX_STAMPS
-		);
+	private function record_probe_hit( $bucket, $trip_key ) {
+		$key = self::PROBE_HITS_TRANSIENT . md5( (string) $bucket );
+
+		return ADC_Security_Rate_Limit::with_lock( $key, static function () use ( $trip_key, $key ) {
+			if ( ADC_Security_Rate_Limit::get_fresh_transient( $trip_key ) ) {
+				return null;
+			}
+
+			$hits = self::record_window_hit( $key, self::PROBE_WINDOW, self::PROBE_THRESHOLD, self::PROBE_MAX_STAMPS );
+			if ( $hits >= self::PROBE_THRESHOLD ) {
+				set_transient( $trip_key, 1, self::PROBE_RETRY_AFTER );
+			}
+
+			return $hits;
+		} );
 	}
 
 	/**
@@ -1521,7 +1530,7 @@ class ADC_Security_Firewall_Rules {
 	 * @return bool
 	 */
 	private function record_legitimate_block( $rule_id, $user_id ) {
-		$hits = $this->record_window_hit(
+		$hits = self::record_window_hit(
 			self::STREAK_TRANSIENT . md5( (string) $rule_id . '|' . (int) $user_id ),
 			self::SAFE_MODE_WINDOW,
 			self::SAFE_MODE_LIMIT,

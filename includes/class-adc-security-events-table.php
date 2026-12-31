@@ -168,7 +168,12 @@ class ADC_Security_Events_Table extends WP_List_Table {
 				$label    = isset( self::$severity_labels[ $severity ] ) ? self::$severity_labels[ $severity ] : $severity;
 				return '<span class="adc-severity adc-severity-' . esc_attr( $severity ) . '">' . esc_html( $label ) . '</span>';
 			case 'username':
-				return esc_html( $item['username'] );
+				$username = isset( $item['username'] ) ? (string) $item['username'] : '';
+				if ( '' === $username && ! empty( $item['user_id'] ) ) {
+					$user     = get_userdata( (int) $item['user_id'] );
+					$username = $user && ! empty( $user->user_login ) ? $user->user_login : '#' . (int) $item['user_id'];
+				}
+				return esc_html( $username );
 			case 'ip':
 				return esc_html( $item['ip'] );
 			case 'object':

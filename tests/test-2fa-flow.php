@@ -25,13 +25,63 @@ class WP_User {
 
 class WP_Error {
 	private $messages = array();
-	public function __construct( $code = '', $message = '' ) {
+	private $data = array();
+	public function __construct( $code = '', $message = '', $data = '' ) {
 		if ( $code ) {
-			$this->add( $code, $message );
+			$this->add( $code, $message, $data );
 		}
 	}
-	public function add( $code, $message ) { $this->messages[ $code ][] = $message; }
-	public function get_error_messages( $code ) { return $this->messages[ $code ] ?? array(); }
+	public function add( $code, $message, $data = '' ) {
+		$this->messages[ $code ][] = $message;
+		if ( '' !== $data ) {
+			$this->data[ $code ] = $data;
+		}
+	}
+	public function add_data( $data, $code = '' ) {
+		$code = '' === $code ? $this->get_error_code() : $code;
+		if ( '' !== $code ) {
+			$this->data[ $code ] = $data;
+		}
+	}
+	public function get_error_code() {
+		$codes = array_keys( $this->messages );
+		return $codes[0] ?? '';
+	}
+	public function get_error_codes() {
+		return array_keys( $this->messages );
+	}
+	public function get_error_data( $code = '' ) {
+		$code = '' === $code ? $this->get_error_code() : $code;
+		return $this->data[ $code ] ?? null;
+	}
+	public function get_error_message( $code = '' ) {
+		$messages = $this->get_error_messages( $code );
+		return $messages[0] ?? '';
+	}
+	public function get_error_messages( $code = '' ) {
+		if ( '' === $code ) {
+			$all = array();
+			foreach ( $this->messages as $list ) {
+				$all = array_merge( $all, $list );
+			}
+			return $all;
+		}
+		return $this->messages[ $code ] ?? array();
+	}
+}
+
+class WP_REST_Request {
+	private $method;
+	private $route;
+	private $params;
+	public function __construct( $method = 'GET', $route = '', array $params = array() ) {
+		$this->method = $method;
+		$this->route  = $route;
+		$this->params = $params;
+	}
+	public function get_method() { return $this->method; }
+	public function get_route() { return $this->route; }
+	public function get_param( $key ) { return $this->params[ $key ] ?? null; }
 }
 
 final class Redirect extends RuntimeException {}
@@ -77,7 +127,7 @@ function wp_get_current_user() { return $GLOBALS['fake_user']; }
 function get_current_user_id() { return wp_get_current_user()->ID; }
 function get_user_by( $field, $id ) { return empty( $GLOBALS['deleted_user'] ) ? wp_get_current_user() : false; }
 function get_userdata( $id ) { return get_user_by( 'id', $id ); }
-function is_user_logged_in() { return true; }
+function is_user_logged_in() { return $GLOBALS['logged_in'] ?? true; }
 function user_can( $user, $cap ) { return in_array( $cap, $user->caps, true ); }
 function current_user_can( $cap ) { return user_can( wp_get_current_user(), $cap ); }
 function get_user_meta( $id, $key, $single ) { return $GLOBALS['meta'][ $key ] ?? ''; }
@@ -290,5 +340,118 @@ $callback( $errors, 'customer', '' );
 check( ! $errors->get_error_messages( $short ), 'WooCommerce registration should allow a generated password.' );
 $callback( $errors, 'customer', 'éêëè' );
 check( 1 === count( $errors->get_error_messages( $short ) ), 'The policy counted UTF-8 bytes instead of characters.' );
+
+// REST API enforcement of required 2FA after grace period.
+check( isset( $hooks['rest_authentication_errors'] ) && $hooks['rest_authentication_errors'][1] > 100, 'REST 2FA grace enforcement must run at a late rest_authentication_errors priority.' );
+$meta = array();
+$options[ ADC_Security_Settings::OPTION_NAME ]['2fa_required_roles'] = array( 'customer' );
+$options[ ADC_Security_Settings::OPTION_NAME ]['2fa_grace_days']     = 0;
+$fake_user->caps = array();
+// Reset application password tracking to another user so $fake_user is treated as cookie-authenticated.
+do_action( 'application_password_did_authenticate', $other_user );
+
+$GLOBALS['wp'] = (object) array( 'query_vars' => array( 'rest_route' => '/wp/v2/posts' ) );
+$rest_blocked  = $two_factor->enforce_grace_period_rest( true );
+check(
+	$rest_blocked instanceof WP_Error
+		&& 'adc_2fa_setup_required' === $rest_blocked->get_error_code()
+		&& 403 === ( $rest_blocked->get_error_data()['status'] ?? 0 )
+		&& false !== strpos( $rest_blocked->get_error_message(), 'profile.php#adc-2fa' ),
+	'Overdue cookie-authenticated REST user was not blocked with 403 and setup location.'
+);
+
+$fake_user->caps = array( 'manage_options' );
+$admin_blocked   = $two_factor->enforce_grace_period_rest( null );
+check(
+	$admin_blocked instanceof WP_Error
+		&& 'adc_2fa_setup_required' === $admin_blocked->get_error_code()
+		&& false !== strpos( $admin_blocked->get_error_message(), 'admin.php?page=adc-security&tab=2fa' ),
+	'Overdue administrator REST error did not point to the 2FA tab.'
+);
+$fake_user->caps = array();
+
+$earlier_error = new WP_Error( 'rest_cookie_invalid_nonce', 'bad nonce', array( 'status' => 403 ) );
+check( $earlier_error === $two_factor->enforce_grace_period_rest( $earlier_error ), 'REST 2FA check overwrote an earlier authentication error.' );
+
+$GLOBALS['logged_in'] = false;
+check( null === $two_factor->enforce_grace_period_rest( null ), 'REST 2FA check ran for a logged-out visitor.' );
+$GLOBALS['logged_in'] = true;
+
+// Grace period window behaves identically on REST and wp-admin.
+$meta = array();
+$options[ ADC_Security_Settings::OPTION_NAME ]['2fa_grace_days'] = 7;
+check( true === $two_factor->enforce_grace_period_rest( true ), 'User inside a new REST grace period was blocked early.' );
+check( ! empty( $meta[ ADC_Security_2fa::META_REQUIRED_SINCE ] ), 'First REST sight did not start the grace clock.' );
+$meta[ ADC_Security_2fa::META_REQUIRED_SINCE ] = time() - ( 8 * DAY_IN_SECONDS );
+check( $two_factor->enforce_grace_period_rest( true ) instanceof WP_Error, 'User past the grace period on REST was not blocked.' );
+
+// WooCommerce Store API routes are exempt (exact or /wc/store/ prefix only).
+foreach ( array( '/wc/store', '/wc/store/', '/wc/store/v1/cart', '/wc/store/v1/checkout' ) as $store_route ) {
+	$GLOBALS['wp'] = (object) array( 'query_vars' => array( 'rest_route' => $store_route ) );
+	check( true === $two_factor->enforce_grace_period_rest( true ), 'WooCommerce Store API route was blocked: ' . $store_route );
+}
+foreach ( array( '/wc/store-extra', '/wc/storefront/v1/cart', '/wc/store/../../wp/v2/users', 'wc/store/v1/cart' ) as $non_store_route ) {
+	$GLOBALS['wp'] = (object) array( 'query_vars' => array( 'rest_route' => $non_store_route ) );
+	check( $two_factor->enforce_grace_period_rest( true ) instanceof WP_Error, 'Non-store route bypassed 2FA REST enforcement: ' . $non_store_route );
+}
+
+// Application password requests are exempt (plugin has its own application-password setting).
+$GLOBALS['wp'] = (object) array( 'query_vars' => array( 'rest_route' => '/wp/v2/posts' ) );
+do_action( 'application_password_did_authenticate', $fake_user );
+check( true === $two_factor->enforce_grace_period_rest( true ), 'Application-password REST request was blocked by grace-period check.' );
+do_action( 'application_password_did_authenticate', $other_user );
+
+// Enrolled users pass REST, and admin-post/admin-ajax remain exempt from wp-admin redirect.
+$meta[ ADC_Security_2fa::META_ENABLED ] = 1;
+check( true === $two_factor->enforce_grace_period_rest( true ), 'Enrolled user was blocked on REST.' );
+unset( $meta[ ADC_Security_2fa::META_ENABLED ] );
+foreach ( array( 'admin-post.php', 'admin-ajax.php' ) as $exempt_page ) {
+	$pagenow = $exempt_page;
+	$two_factor->enforce_grace_period();
+}
+
+// Password policy enforcement on REST user endpoints (direct and /batch/v1 sub-requests).
+check( isset( $hooks['rest_request_before_callbacks'] ), 'REST password policy hook is missing.' );
+$options[ ADC_Security_Settings::OPTION_NAME ]['password_min_length']   = 8;
+$options[ ADC_Security_Settings::OPTION_NAME ]['password_block_common'] = 1;
+
+foreach ( array(
+	array( 'POST', '/wp/v2/users' ),
+	array( 'POST', '/wp/v2/users/42' ),
+	array( 'PUT', '/wp/v2/users/42' ),
+	array( 'PATCH', '/wp/v2/users/me' ),
+	array( 'PATCH', '/wp/v2/users/me/' ),
+	array( 'POST', '/wc/v3/customers' ),
+	array( 'PUT', '/wc/v3/customers/42' ),
+) as list( $method, $route ) ) {
+	$req = new WP_REST_Request( $method, $route, array( 'password' => 'admin' ) );
+	$res = $two_factor->validate_password_policy_rest( null, array(), $req );
+	check(
+		$res instanceof WP_Error
+			&& 400 === ( $res->get_error_data( 'adc_security_password_too_short' )['status'] ?? 0 )
+			&& 400 === ( $res->get_error_data( 'adc_security_password_too_common' )['status'] ?? 0 )
+			&& 2 === count( $res->get_error_messages() ),
+		"REST password policy failed to reject weak password on $method $route."
+	);
+}
+
+foreach ( array( 'create', 'update' ) as $batch_key ) {
+	$req = new WP_REST_Request( 'POST', '/wc/v3/customers/batch', array( $batch_key => array( array( 'password' => 'S3cure!Pass99' ), array( 'email' => 'no-password@example.test' ), array( 'password' => 'admin' ) ) ) );
+	check( $two_factor->validate_password_policy_rest( null, array(), $req ) instanceof WP_Error, "Weak password in a WooCommerce customer batch ($batch_key) was accepted." );
+}
+check( null === $two_factor->validate_password_policy_rest( null, array(), new WP_REST_Request( 'POST', '/wc/v3/customers/batch', array( 'create' => array( array( 'password' => 'S3cure!Pass99' ) ), 'delete' => array( 7 ) ) ) ), 'A valid WooCommerce customer batch was refused.' );
+
+// REST parameters are NOT slashed: a literal backslash counts as a real character.
+$options[ ADC_Security_Settings::OPTION_NAME ]['password_min_length'] = 5;
+$slash_req = new WP_REST_Request( 'POST', '/wp/v2/users/me', array( 'password' => "a\\'b!" ) );
+check( null === $two_factor->validate_password_policy_rest( null, array(), $slash_req ), 'REST password policy wrongly unslashed a literal backslash.' );
+
+// Strong password, empty password, non-write methods, other routes, and pre-existing responses pass through.
+check( null === $two_factor->validate_password_policy_rest( null, array(), new WP_REST_Request( 'POST', '/wp/v2/users', array( 'password' => 'S3cure!Pass99' ) ) ), 'Strong REST password was rejected.' );
+check( null === $two_factor->validate_password_policy_rest( null, array(), new WP_REST_Request( 'POST', '/wp/v2/users/me', array( 'password' => '' ) ) ), 'Empty REST password param was rejected.' );
+check( null === $two_factor->validate_password_policy_rest( null, array(), new WP_REST_Request( 'GET', '/wp/v2/users/me', array( 'password' => '123' ) ) ), 'GET request should not run password policy.' );
+check( null === $two_factor->validate_password_policy_rest( null, array(), new WP_REST_Request( 'POST', '/wp/v2/users/42/application-passwords', array( 'password' => '123' ) ) ), 'Unrelated sub-route should not run password policy.' );
+check( null === $two_factor->validate_password_policy_rest( null, array(), new WP_REST_Request( 'POST', '/wp/v2/posts', array( 'password' => '123' ) ) ), 'Post password param should not trigger user password policy.' );
+check( $earlier_error === $two_factor->validate_password_policy_rest( $earlier_error, array(), new WP_REST_Request( 'POST', '/wp/v2/users', array( 'password' => '123' ) ) ), 'REST password policy overwrote an earlier response error.' );
 
 fwrite( STDOUT, "2FA flow tests passed.\n" );

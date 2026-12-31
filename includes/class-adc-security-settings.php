@@ -74,6 +74,7 @@ class ADC_Security_Settings {
 		add_action( 'admin_post_adc_security_restore_keys', array( $this, 'handle_restore_keys' ) );
 		add_action( 'admin_post_adc_security_unblock_ip', array( $this, 'handle_unblock_ip' ) );
 		add_action( 'admin_post_adc_security_export_events', array( $this, 'handle_export_events' ) );
+		add_action( 'admin_post_adc_security_scan_now', array( $this, 'handle_scan_now' ) );
         // Removed global admin_head hook to prevent interference and fix warnings
 	}
 
@@ -460,7 +461,7 @@ class ADC_Security_Settings {
 			'adc_security_hardening_section',
 			array(
 				'label_for' => 'disable_rest_api',
-				'description' => 'Restricts access to the REST API endpoints to logged-in users only. This prevents improved reconnaissance by bots.',
+				'description' => 'Restricts REST API access to logged-in users only. WooCommerce cart and checkout blocks (Store API) and CSP violation reports keep working for visitors; contact forms and other plugins may still need the <code>adc_security_public_rest_routes</code> filter.',
 			)
 		);
 
@@ -483,7 +484,7 @@ class ADC_Security_Settings {
 			'adc_security_vulnerability_feed_section',
 			array(
 				'label_for'   => 'vulnerability_feed_enabled',
-				'description' => 'Match the installed WordPress version and every active WordPress.org plugin against the free, public WPVulnerability database. Only the core version and the plugin slugs are sent, never users, URLs or content. A result is a cross-reference, not a clean bill of health, so keep installing updates.',
+				'description' => 'Match the installed WordPress version and all installed plugins and themes against the free, public WPVulnerability database, and email the site admin once for each new problem found. Only the WordPress version and plugin and theme directory names (slugs) are sent, never users, URLs or content. A result is a cross-reference, not a clean bill of health, so keep installing updates.',
 			)
 		);
 
@@ -1421,6 +1422,43 @@ class ADC_Security_Settings {
 	}
 
 	/**
+	 * Handle a manual "Scan now" request from the Dashboard System & Integrity card.
+	 */
+	public function handle_scan_now() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You are not allowed to run security scans.', 'adc-security' ), 403 );
+		}
+
+		check_admin_referer( 'adc_security_scan_now', 'adc_security_scan_nonce' );
+
+		if ( ! isset( $_SERVER['REQUEST_METHOD'] ) || 'POST' !== strtoupper( (string) $_SERVER['REQUEST_METHOD'] ) ) {
+			wp_die( esc_html__( 'Method not allowed.', 'adc-security' ), 405 );
+		}
+
+		$scan   = isset( $_POST['scan'] ) && is_string( $_POST['scan'] ) ? sanitize_key( wp_unslash( $_POST['scan'] ) ) : '';
+		$notice = '';
+
+		if ( 'integrity' === $scan && class_exists( 'ADC_Security_Integrity' ) && method_exists( 'ADC_Security_Integrity', 'request_scan' ) ) {
+			ADC_Security_Integrity::request_scan();
+			$notice = 'integrity';
+		} elseif ( 'components' === $scan && class_exists( 'ADC_Security_Vulnerabilities' ) && method_exists( 'ADC_Security_Vulnerabilities', 'request_scan' ) ) {
+			ADC_Security_Vulnerabilities::request_scan();
+			$notice = 'components';
+		}
+
+		$args = array(
+			'page' => 'adc-security',
+			'tab'  => 'overview',
+		);
+		if ( '' !== $notice ) {
+			$args['adc_scan_notice'] = $notice;
+		}
+
+		wp_safe_redirect( add_query_arg( $args, admin_url( 'admin.php' ) ) . '#adc-sec-system' );
+		exit;
+	}
+
+	/**
 	 * Neutralise spreadsheet formula prefixes in one CSV cell.
 	 *
 	 * @param mixed $value Cell value.
@@ -2046,7 +2084,7 @@ class ADC_Security_Settings {
 	 * Section intro for the known-vulnerability feed.
 	 */
 	public function render_vulnerability_feed_section_intro() {
-		echo '<p>The daily component scan always checks plugin maintenance health locally. The optional cross-reference below adds known CVEs for the installed WordPress version and the active plugins, using the free and open WPVulnerability API (no API key, no account).</p>';
+		echo '<p>The daily component scan always asks WordPress.org whether each installed plugin is still available and maintained. The optional cross-reference below adds known CVEs for the installed WordPress version and all installed plugins and themes, using the free and open WPVulnerability API (no API key, no account), and emails you once for each new problem.</p>';
 	}
 
 	/**

@@ -37,7 +37,9 @@ if ( ADC_Security_2fa::is_legacy_ciphertext( $encrypted ) ) {
 
 // Encrypt-then-MAC path (openssl2) round-trips explicitly.
 $openssl_v2 = new ReflectionMethod( ADC_Security_2fa::class, 'encrypt_openssl_v2' );
-$openssl_v2->setAccessible( true );
+if ( PHP_VERSION_ID < 80100 ) {
+	$openssl_v2->setAccessible( true );
+}
 $v2_key = hash_hmac( 'sha256', wp_salt( 'auth' ) . '|' . wp_salt( 'secure_auth' ), 'adc-security-totp-v2', true );
 $value = $openssl_v2->invoke( null, $plain, $v2_key );
 if ( 0 !== strpos( $value, 'openssl2:' ) || $plain !== ADC_Security_2fa::decrypt( $value ) ) {

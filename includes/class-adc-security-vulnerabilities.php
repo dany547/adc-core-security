@@ -4,13 +4,13 @@
  *
  * Zero-configuration component health scan with two independent signals:
  *
- * 1. Plugin maintenance health (always on): flags active plugins that are
+ * 1. Plugin maintenance health (always on): flags installed plugins that are
  *    closed in the WordPress.org directory or haven't shipped an update in
  *    over two years. Checks rotate and use only the WordPress.org plugins API.
  * 2. Known-vulnerability cross-reference (opt-in): matches the installed
- *    WordPress core version and every active WordPress.org plugin against the
+ *    WordPress core version and installed plugins and themes against the
  *    public WPVulnerability database API (https://www.wpvulnerability.net),
- *    which is free and needs no API key. Only the core version and the plugin
+ *    which is free and needs no API key. Only the core version and component
  *    slugs are sent — never site URLs, users or content.
  *
  * The feed is a cross-reference, not a proof of cleanliness: an empty result
@@ -33,7 +33,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 class ADC_Security_Vulnerabilities {
 
 	const CRON_HOOK       = 'adc_security_vuln_scan';
+	const SCAN_NOW_HOOK   = 'adc_security_vuln_scan_now';
 	const RESULT_OPTION   = 'adc_security_vuln_result';
+	const ALERTED_OPTION  = 'adc_security_vuln_alerted';
 	const ABANDONED_YEARS = 2;
 	const MAINTENANCE_LOOKUPS_PER_SCAN = 25;
 
@@ -48,28 +50,36 @@ class ADC_Security_Vulnerabilities {
 	const FEED_CACHE_TTL = 12 * HOUR_IN_SECONDS;
 
 	/**
-	 * How long a component's findings stay in the result set without being
-	 * re-checked (relevant because plugin lookups are rotated across runs).
-	 */
-	const FEED_MAX_AGE_DAYS = 7;
-
-	/**
-	 * Component lookups performed per scan run. Plugin lookups rotate, so one
-	 * cron run never fires an unbounded number of HTTP requests; core is always
-	 * checked because it is a single request with the highest signal.
+	 * Component lookups performed per scan run. Core goes first, and the
+	 * remaining slots rotate through plugins and themes.
 	 */
 	const FEED_LOOKUPS_PER_SCAN = 25;
 
 	public function __construct() {
 		add_action( self::CRON_HOOK, array( $this, 'run_scan' ) );
+		add_action( self::SCAN_NOW_HOOK, array( $this, 'run_scan' ) );
 
 		if ( ! wp_next_scheduled( self::CRON_HOOK ) ) {
 			wp_schedule_event( time() + HOUR_IN_SECONDS, 'daily', self::CRON_HOOK );
 		}
 	}
 
+	public static function request_scan(): void {
+		$now       = time();
+		$scheduled = wp_next_scheduled( self::CRON_HOOK );
+		if ( ( false === $scheduled || $scheduled > $now + 60 ) && ! wp_next_scheduled( self::SCAN_NOW_HOOK ) ) {
+			// Use a separate hook so core's 10-minute duplicate window does not block this request.
+			wp_schedule_single_event( $now, self::SCAN_NOW_HOOK );
+		}
+	}
+
+	public static function clear_schedules(): void {
+		wp_clear_scheduled_hook( self::CRON_HOOK );
+		wp_clear_scheduled_hook( self::SCAN_NOW_HOOK );
+	}
+
 	/**
-	 * Run the scan and store results. Safe to call directly (e.g. "Scan Now").
+	 * Run the scan and store results.
 	 */
 	public function run_scan() {
 		if ( class_exists( 'ADC_Security_Cron_Health' ) ) {
@@ -84,13 +94,20 @@ class ADC_Security_Vulnerabilities {
 		}
 
 		$active_plugins = get_option( 'active_plugins', array() );
-		$all_plugins    = get_plugins();
+		if ( is_multisite() ) {
+			$active_plugins = array_merge( $active_plugins, array_keys( get_site_option( 'active_sitewide_plugins', array() ) ) );
+		}
+		$active  = array_fill_keys( $active_plugins, true );
+		$plugins = get_plugins();
+		ksort( $plugins, SORT_STRING );
+		$plugins = array_intersect_key( $plugins, $active ) + $plugins;
 
+		$components  = $this->installed_components( $plugins, $active );
 		$previous    = get_option( self::RESULT_OPTION, array() );
 		$previous    = is_array( $previous ) ? $previous : array();
-		$maintenance = $this->refresh_maintenance( $active_plugins, $all_plugins, $previous );
+		$maintenance = $this->refresh_maintenance( $plugins, $active, $previous );
 		$findings    = array_values( $maintenance['maintenance_findings'] );
-		$feed        = $this->refresh_feed( $active_plugins, $all_plugins, $previous );
+		$feed        = $this->refresh_feed( $components, $previous );
 
 		if ( ! empty( $feed['findings'] ) ) {
 			$findings = array_merge( $findings, $feed['findings'] );
@@ -105,17 +122,19 @@ class ADC_Security_Vulnerabilities {
 		 * @param array $active_plugins Active plugin files.
 		 */
 		$findings = apply_filters( 'adc_security_vulnerability_findings', $findings, $active_plugins );
+		$alert_components = $this->send_digest( $findings, $components, $previous['alert_components'] ?? array() );
 
 		update_option(
 			self::RESULT_OPTION,
 			array_merge(
 				$maintenance,
 				array(
-					'scanned_at'      => time(),
-					'findings'        => $findings,
-					'feed_checked_at' => $feed['feed_checked_at'],
-					'feed_offset'     => $feed['feed_offset'],
-					'feed_cache'      => $feed['feed_cache'],
+					'scanned_at'       => time(),
+					'findings'         => $findings,
+					'feed_checked_at'  => $feed['feed_checked_at'],
+					'feed_offset'      => $feed['feed_offset'],
+					'feed_cache'       => $feed['feed_cache'],
+					'alert_components' => $alert_components,
 				)
 			),
 			false
@@ -127,15 +146,19 @@ class ADC_Security_Vulnerabilities {
 	// -------------------------------------------------------------------------
 
 	/**
-	 * @param array $active_plugins Active plugin files.
-	 * @param array $all_plugins    Plugin headers from get_plugins().
-	 * @param array $previous       Previous stored result.
+	 * @param array $plugins  Installed plugin headers, active first.
+	 * @param array $active   Active plugin files keyed by path.
+	 * @param array $previous Previous stored result.
 	 * @return array Maintenance findings and next batch offset.
 	 */
-	private function refresh_maintenance( array $active_plugins, array $all_plugins, array $previous ) {
-		$queue    = array_intersect_key( $all_plugins, array_flip( $active_plugins ) );
+	private function refresh_maintenance( array $plugins, array $active, array $previous ) {
+		$queue = array_filter(
+			$plugins,
+			static function ( $plugin ) {
+				return '' !== (string) ( $plugin['Version'] ?? '' );
+			}
+		);
 		$findings = array_intersect_key( $previous['maintenance_findings'] ?? array(), $queue );
-		ksort( $queue, SORT_STRING );
 		$files  = array_keys( $queue );
 		$count  = count( $files );
 		$offset = (int) ( $previous['maintenance_offset'] ?? 0 );
@@ -149,10 +172,18 @@ class ADC_Security_Vulnerabilities {
 			$finding     = $this->check_plugin( $plugin_file, $queue[ $plugin_file ] );
 			if ( $finding ) {
 				$findings[ $plugin_file ] = $finding;
-			} else {
+			} elseif ( null === $finding ) {
 				unset( $findings[ $plugin_file ] );
 			}
 		}
+
+		foreach ( $findings as $file => &$finding ) {
+			$finding['type']    = 'plugin';
+			$finding['slug']    = self::plugin_slug( $file );
+			$finding['version'] = (string) $queue[ $file ]['Version'];
+			$finding['active']  = isset( $active[ $file ] );
+		}
+		unset( $finding );
 
 		return array(
 			'maintenance_findings' => $findings,
@@ -172,10 +203,13 @@ class ADC_Security_Vulnerabilities {
 	/**
 	 * @param string $plugin_file Relative plugin file, e.g. "foo/foo.php".
 	 * @param array  $plugin_data Plugin header data from get_plugins().
-	 * @return array|null Finding, or null if nothing to report.
+	 * @return array|false|null Finding, false on failure, or null if clear.
 	 */
 	private function check_plugin( $plugin_file, array $plugin_data ) {
 		$slug = self::plugin_slug( $plugin_file );
+		if ( 'adc-security' === $slug ) {
+			return null; // Not hosted on WordPress.org; the name could belong to someone else there.
+		}
 
 		$response = plugins_api(
 			'plugin_information',
@@ -189,13 +223,13 @@ class ADC_Security_Vulnerabilities {
 			return $this->check_closed_plugin( $slug, $plugin_data['Name'] ?? $slug, $response );
 		}
 
-		if ( ! isset( $response->last_updated ) ) {
-			return null;
+		if ( ! isset( $response->last_updated ) || ! is_string( $response->last_updated ) ) {
+			return false;
 		}
 
 		$last_updated = strtotime( $response->last_updated );
 		if ( ! $last_updated ) {
-			return null;
+			return false;
 		}
 
 		$age_years = ( time() - $last_updated ) / YEAR_IN_SECONDS;
@@ -221,7 +255,7 @@ class ADC_Security_Vulnerabilities {
 	 * @param string   $slug     WordPress.org slug.
 	 * @param string   $name     Plugin display name.
 	 * @param WP_Error $response Plugin information error.
-	 * @return array|null Closure finding, if confirmed.
+	 * @return array|false|null Closure finding, false on failure, or null if not listed.
 	 */
 	private function check_closed_plugin( $slug, $name, $response ) {
 		$message = $response->get_error_message();
@@ -253,7 +287,7 @@ class ADC_Security_Vulnerabilities {
 		}
 
 		if ( ! $closed ) {
-			return null;
+			return false;
 		}
 
 		$finding = array(
@@ -284,17 +318,56 @@ class ADC_Security_Vulnerabilities {
 	}
 
 	/**
-	 * Refresh the feed cache: core every run, plugins in a rotating batch.
-	 *
-	 * @param array $active_plugins Active plugin files.
-	 * @param array $all_plugins    Plugin headers from get_plugins().
-	 * @param array $previous       Previous stored result.
-	 * @return array{feed_cache:array,feed_offset:int,feed_checked_at:int,findings:array}
-	 *
-	 * The returned keys match the option keys this method reads from
-	 * $previous, so its own output can be fed straight back in on the next run.
+	 * Build the installed component queue, with active plugins before inactive ones.
 	 */
-	private function refresh_feed( array $active_plugins, array $all_plugins, array $previous ) {
+	private function installed_components( array $plugins, array $active ) {
+		$components = array(
+			'core:wordpress' => array(
+				'type'    => 'core',
+				'slug'    => 'wordpress',
+				'name'    => 'WordPress',
+				'version' => (string) get_bloginfo( 'version' ),
+				'active'  => true,
+			),
+		);
+
+		foreach ( $plugins as $file => $plugin ) {
+			$slug = self::plugin_slug( $file );
+			if ( ! $slug || 'adc-security' === $slug || isset( $components[ 'plugin:' . $slug ] ) ) {
+				continue;
+			}
+			$components[ 'plugin:' . $slug ] = array(
+				'type'    => 'plugin',
+				'slug'    => $slug,
+				'name'    => $plugin['Name'] ?? $slug,
+				'version' => (string) ( $plugin['Version'] ?? '' ),
+				'active'  => isset( $active[ $file ] ),
+			);
+		}
+
+		$stylesheet = get_stylesheet();
+		$template   = get_template();
+		$themes     = wp_get_themes();
+		ksort( $themes, SORT_STRING );
+		foreach ( $themes as $slug => $theme ) {
+			$slug = (string) $slug;
+			$components[ 'theme:' . $slug ] = array(
+				'type'    => 'theme',
+				'slug'    => $slug,
+				'name'    => $theme->get( 'Name' ) ?: $slug,
+				'version' => (string) $theme->get( 'Version' ),
+				'active'  => $slug === $stylesheet || $slug === $template,
+			);
+		}
+
+		return $components;
+	}
+
+	/**
+	 * Refresh core and one rotating batch. A failed request never invalidates
+	 * a past answer for the same installed version.
+	 */
+	private function refresh_feed( array $components, array $previous ) {
 		if ( ! $this->is_feed_enabled() ) {
 			return array(
 				'feed_cache'      => array(),
@@ -304,137 +377,89 @@ class ADC_Security_Vulnerabilities {
 			);
 		}
 
-		$cache      = isset( $previous['feed_cache'] ) && is_array( $previous['feed_cache'] ) ? $previous['feed_cache'] : array();
-		$offset     = isset( $previous['feed_offset'] ) ? max( 0, (int) $previous['feed_offset'] ) : 0;
-		$checked_at = isset( $previous['feed_checked_at'] ) ? (int) $previous['feed_checked_at'] : 0;
-
-		// Build the component queue: core plus every active WordPress.org plugin.
-		$core_version = (string) get_bloginfo( 'version' );
-		$queue        = array();
-
-		foreach ( $active_plugins as $plugin_file ) {
-			if ( ! isset( $all_plugins[ $plugin_file ] ) ) {
-				continue;
+		$core     = $components['core:wordpress'];
+		$core_key = 'core:' . $core['version'];
+		unset( $components['core:wordpress'] );
+		$queue  = array_filter(
+			$components,
+			static function ( $component ) {
+				return '' !== $component['version'];
 			}
-
-			$slug = self::plugin_slug( $plugin_file );
-			if ( ! $slug || 'adc-security' === $slug ) {
-				continue;
-			}
-
-			$queue[ $slug ] = array(
-				'name'    => isset( $all_plugins[ $plugin_file ]['Name'] ) ? $all_plugins[ $plugin_file ]['Name'] : $slug,
-				'version' => isset( $all_plugins[ $plugin_file ]['Version'] ) ? (string) $all_plugins[ $plugin_file ]['Version'] : '',
-			);
-		}
-
-		ksort( $queue );
-		$slugs = array_keys( $queue );
-
-		$cache[ 'core:' . $core_version ] = array(
-			'checked_at' => time(),
-			'findings'   => $this->scan_core_for_cves( $core_version ),
 		);
+		$keys   = array_keys( $queue );
+		$count  = count( $keys );
+		$offset = max( 0, (int) ( $previous['feed_offset'] ?? 0 ) );
+		if ( $offset >= $count ) {
+			$offset = 0;
+		}
 
-		if ( $slugs ) {
-			$count = count( $slugs );
-			$limit = (int) apply_filters( 'adc_security_vulnerability_feed_lookups_per_scan', self::FEED_LOOKUPS_PER_SCAN );
-			$limit = max( 1, min( $limit, $count ) );
+		$installed  = array( $core_key => $core ) + $queue;
+		$cache      = array_intersect_key( $previous['feed_cache'] ?? array(), $installed );
+		$checked_at = (int) ( $previous['feed_checked_at'] ?? 0 );
+		$limit      = (int) apply_filters( 'adc_security_vulnerability_feed_lookups_per_scan', self::FEED_LOOKUPS_PER_SCAN );
+		$batch      = '' !== $core['version'] ? array( $core_key => $core ) : array();
+		$limit      = min( $count, max( 1, min( $limit, self::FEED_LOOKUPS_PER_SCAN - count( $batch ) ) ) );
+		for ( $i = 0; $i < $limit; ++$i ) {
+			$key           = $keys[ ( $offset + $i ) % $count ];
+			$batch[ $key ] = $queue[ $key ];
+		}
 
-			if ( $offset >= $count ) {
-				$offset = 0;
-			}
-
-			for ( $i = 0; $i < $limit; $i++ ) {
-				$slug = $slugs[ ( $offset + $i ) % $count ];
-
-				$cache[ 'plugin:' . $slug ] = array(
-					'checked_at' => time(),
-					'findings'   => $this->scan_plugin_for_cves( $slug, $queue[ $slug ]['name'], $queue[ $slug ]['version'] ),
+		foreach ( $batch as $key => $component ) {
+			$identifier = 'core' === $component['type'] ? $component['version'] : $component['slug'];
+			$payload    = $this->fetch_component( $component['type'] . '/' . rawurlencode( $identifier ) );
+			if ( null !== $payload ) {
+				$checked_at    = time();
+				$cache[ $key ] = array(
+					'checked_at' => $checked_at,
+					'version'    => $component['version'],
+					'findings'   => $this->build_findings( $component, $payload ),
 				);
-			}
-
-			$offset     = ( $offset + $limit ) % $count;
-			$checked_at = time();
-		}
-
-		// Keep only installed components, and only fresh entries.
-		$installed    = array( 'core:' . $core_version );
-		$stale_before = time() - ( self::FEED_MAX_AGE_DAYS * DAY_IN_SECONDS );
-
-		foreach ( $slugs as $slug ) {
-			$installed[] = 'plugin:' . $slug;
-		}
-
-		foreach ( array_keys( $cache ) as $key ) {
-			$fresh = isset( $cache[ $key ]['checked_at'] ) && (int) $cache[ $key ]['checked_at'] >= $stale_before;
-
-			if ( ! $fresh || ! in_array( $key, $installed, true ) ) {
-				unset( $cache[ $key ] );
 			}
 		}
 
 		$findings = array();
-		foreach ( $cache as $entry ) {
-			if ( ! empty( $entry['findings'] ) ) {
-				$findings = array_merge( $findings, $entry['findings'] );
+		foreach ( $installed as $key => $component ) {
+			$entry = $cache[ $key ] ?? array();
+			// Pre-upgrade plugin cache entries have no trustworthy installed version.
+			$version = $entry['version'] ?? ( $key === $core_key ? $core['version'] : '' );
+			if ( '' !== $version && $version !== $component['version'] ) {
+				continue;
+			}
+			foreach ( $entry['findings'] ?? array() as $finding ) {
+				$finding['type']    = $component['type'];
+				$finding['slug']    = $component['slug'];
+				$finding['active']  = $component['active'];
+				$finding['version'] = $version;
+				$findings[]         = $finding;
 			}
 		}
 
 		return array(
 			'feed_cache'      => $cache,
-			'feed_offset'     => $offset,
+			'feed_offset'     => $count ? ( $offset + $limit ) % $count : 0,
 			'feed_checked_at' => $checked_at,
 			'findings'        => $findings,
 		);
 	}
 
 	/**
-	 * @param string $version Installed WordPress version.
-	 * @return array Findings.
-	 */
-	private function scan_core_for_cves( $version ) {
-		if ( '' === $version ) {
-			return array();
-		}
-
-		// The core endpoint is already scoped to the requested version.
-		$payload = $this->fetch_component( 'core/' . rawurlencode( $version ) );
-
-		return $this->build_findings( 'WordPress ' . $version, $payload, $version );
-	}
-
-	/**
-	 * @param string $slug    Plugin slug.
-	 * @param string $name    Plugin display name.
-	 * @param string $version Installed plugin version.
-	 * @return array Findings.
-	 */
-	private function scan_plugin_for_cves( $slug, $name, $version = '' ) {
-		$payload = $this->fetch_component( 'plugin/' . rawurlencode( $slug ) );
-
-		return $this->build_findings( $name ? $name : $slug, $payload, $version );
-	}
-
-	/**
 	 * Turn a feed payload into findings for one installed version.
-	 *
-	 * @param string $label   Component label shown in the result.
-	 * @param array  $payload Decoded API response.
-	 * @param string $version Installed version.
-	 * @return array Findings.
 	 */
-	private function build_findings( $label, array $payload, $version ) {
+	private function build_findings( array $component, array $payload ) {
 		$findings = array();
+		$label    = 'core' === $component['type'] ? 'WordPress ' . $component['version'] : $component['name'];
 
-		foreach ( self::match_vulnerabilities( $payload, (string) $version ) as $match ) {
+		foreach ( self::match_vulnerabilities( $payload, $component['version'] ) as $match ) {
 			$findings[] = array(
-				'component' => $label,
-				'plugin'    => $label,
-				'issue'     => 'vulnerable',
-				'detail'    => self::describe_match( $match ),
-				'cve'       => $match['cve'],
-				'severity'  => $match['severity'],
+				'component'     => $label,
+				'plugin'        => $label,
+				'issue'         => 'vulnerable',
+				'detail'        => self::describe_match( $match ),
+				'cve'           => $match['cve'],
+				'severity'      => $match['severity'],
+				'score'         => $match['score'],
+				'fixed_version' => $match['fixed_version'],
+				'unfixed'       => $match['unfixed'],
 			);
 		}
 
@@ -442,17 +467,20 @@ class ADC_Security_Vulnerabilities {
 	}
 
 	/**
-	 * Fetch and cache one component from the public feed. Fails closed to an
-	 * empty result: a feed outage must never break the scan.
+	 * Fetch and cache one component, distinguishing a request failure from a
+	 * successful answer with no vulnerabilities.
 	 *
 	 * @param string $path Path below the API base, e.g. "plugin/woocommerce".
-	 * @return array Decoded response, or an empty array on any failure.
+	 * @return array|null Decoded response, or null on failure.
 	 */
 	private function fetch_component( $path ) {
 		$key    = 'adc_vuln_' . md5( $path );
 		$cached = get_transient( $key );
 
-		if ( is_array( $cached ) ) {
+		if ( '' === $cached ) {
+			return null;
+		}
+		if ( self::is_feed_payload( $cached ) ) {
 			return $cached;
 		}
 
@@ -466,21 +494,120 @@ class ADC_Security_Vulnerabilities {
 			)
 		);
 
-		if ( is_wp_error( $response ) || 200 !== (int) wp_remote_retrieve_response_code( $response ) ) {
-			set_transient( $key, array(), HOUR_IN_SECONDS );
-
-			return array();
-		}
-
-		$payload = json_decode( wp_remote_retrieve_body( $response ), true );
-
-		if ( ! is_array( $payload ) || ! isset( $payload['error'] ) || 0 !== (int) $payload['error'] ) {
-			$payload = array();
+		$payload = ! is_wp_error( $response ) && 200 === (int) wp_remote_retrieve_response_code( $response )
+			? json_decode( wp_remote_retrieve_body( $response ), true ) : null;
+		if ( ! self::is_feed_payload( $payload ) ) {
+			set_transient( $key, '', HOUR_IN_SECONDS );
+			return null;
 		}
 
 		set_transient( $key, $payload, self::FEED_CACHE_TTL );
 
 		return $payload;
+	}
+
+	/**
+	 * Only accept a successful envelope with a list or explicit null.
+	 */
+	private static function is_feed_payload( $payload ): bool {
+		if ( ! in_array( $payload['error'] ?? null, array( 0, '0' ), true )
+			|| ! is_array( $payload['data'] ?? null )
+			|| ! array_key_exists( 'vulnerability', $payload['data'] ) ) {
+			return false;
+		}
+
+		$list = $payload['data']['vulnerability'];
+		return null === $list || ( is_array( $list ) && array_values( $list ) === $list );
+	}
+
+	/**
+	 * Send one digest, returning the component index for the bounded hash list.
+	 * The index lets us prune uninstalled components without deleting history
+	 * when a CVE disappears from the feed or a version changes.
+	 */
+	private function send_digest( array $findings, array $components, array $previous_index ): array {
+		$stored  = (array) get_option( self::ALERTED_OPTION, array() );
+		$alerted = array_intersect_key( $previous_index, array_fill_keys( $stored, true ) );
+		$alerted = array_intersect( $alerted, array_keys( $components ) );
+		$pending = array();
+		$lines   = array();
+
+		foreach ( $findings as $finding ) {
+			$key = ( $finding['type'] ?? '' ) . ':' . ( $finding['slug'] ?? '' );
+			if ( ! isset( $components[ $key ] ) || '' === ( $finding['version'] ?? '' ) || $components[ $key ]['version'] !== $finding['version'] ) {
+				continue;
+			}
+
+			$closed = 'closed' === ( $finding['issue'] ?? '' );
+			$ids    = $closed ? array( 'closed' ) : ( 'vulnerable' === ( $finding['issue'] ?? '' ) ? (array) ( $finding['cve'] ?? array() ) : array() );
+			$new    = array();
+			foreach ( $ids as $id ) {
+				if ( ! $closed && ( ! is_string( $id ) || ! preg_match( '/^CVE-\d{4}-\d{4,}$/D', $id ) ) ) {
+					continue;
+				}
+				$hash = md5( $finding['type'] . '|' . $finding['slug'] . '|' . $id . '|' . $finding['version'] );
+				if ( ! isset( $alerted[ $hash ] ) && ! isset( $pending[ $hash ] ) ) {
+					$pending[ $hash ] = $key;
+					$new[]            = $id;
+				}
+			}
+			if ( ! $new ) {
+				continue;
+			}
+
+			$detail = $closed ? __( 'Closed on WordPress.org', 'adc-security' ) : implode( ', ', $new );
+			if ( '' !== ( $finding['score'] ?? '' ) ) {
+				/* translators: 1: CVE identifiers, 2: CVSS score. */
+				$detail = sprintf( __( '%1$s (CVSS %2$s)', 'adc-security' ), $detail, $finding['score'] );
+			}
+			if ( $closed ) {
+				$fix = __( 'no more updates; replace it', 'adc-security' );
+			} elseif ( ! empty( $finding['unfixed'] ) ) {
+				$fix = __( 'no fix yet', 'adc-security' );
+			} else {
+				$fix = __( 'install the latest update', 'adc-security' );
+			}
+			if ( ! empty( $finding['fixed_version'] ) ) {
+				/* translators: %s: first version outside the affected range. */
+				$fix = sprintf( __( 'fixed in %s', 'adc-security' ), $finding['fixed_version'] );
+			}
+
+			$lines[] = sprintf(
+				/* translators: 1: component name, 2: installed version, 3: activity status, 4: vulnerability details, 5: fix information. */
+				__( '%1$s %2$s (%3$s): %4$s — %5$s.', 'adc-security' ),
+				$components[ $key ]['name'],
+				$finding['version'],
+				$components[ $key ]['active'] ? __( 'active', 'adc-security' ) : __( 'inactive', 'adc-security' ),
+				$detail,
+				$fix
+			);
+		}
+
+		if ( $lines ) {
+			/**
+			 * Filter recipients for the vulnerability digest; return an empty list to disable it.
+			 *
+			 * @param string[] $recipients Admin email address by default.
+			 */
+			$recipients = array_filter( (array) apply_filters( 'adc_security_vulnerability_alert_recipients', array( get_option( 'admin_email' ) ) ) );
+			if ( $recipients ) {
+				$site = wp_strip_all_tags( get_bloginfo( 'name' ), true );
+				/* translators: 1: number of new findings, 2: site name. */
+				$subject = sprintf( __( 'ADC Security: %1$d new known vulnerabilities on %2$s', 'adc-security' ), count( $lines ), $site );
+				$message = $site . "\n\n" . implode( "\n", $lines ) . "\n\n"
+					. __( 'WordPress Updates:', 'adc-security' ) . ' ' . network_admin_url( 'update-core.php' );
+				if ( true === wp_mail( $recipients, $subject, wp_strip_all_tags( $message ) ) ) {
+					$alerted += $pending;
+				}
+			}
+		}
+
+		$alerted = array_slice( $alerted, -500, null, true );
+		$hashes  = array_keys( $alerted );
+		if ( $hashes !== $stored ) {
+			update_option( self::ALERTED_OPTION, $hashes, false );
+		}
+		return $alerted;
 	}
 
 	// -------------------------------------------------------------------------
@@ -548,7 +675,7 @@ class ADC_Security_Vulnerabilities {
 	 *
 	 * @param array  $payload Decoded API response.
 	 * @param string $version Installed version.
-	 * @return array<int,array{cve:string[],title:string,score:string,severity:string,unfixed:bool}>
+	 * @return array<int,array{cve:string[],title:string,score:string,severity:string,unfixed:bool,fixed_version:string}>
 	 */
 	public static function match_vulnerabilities( array $payload, $version ) {
 		if ( isset( $payload['error'] ) && 0 !== (int) $payload['error'] ) {
@@ -575,7 +702,7 @@ class ADC_Security_Vulnerabilities {
 	 * Reduce one feed entry to the fields the finding needs.
 	 *
 	 * @param array $vulnerability Feed entry.
-	 * @return array{cve:string[],title:string,score:string,severity:string,unfixed:bool}
+	 * @return array{cve:string[],title:string,score:string,severity:string,unfixed:bool,fixed_version:string}
 	 */
 	private static function summarize( array $vulnerability ) {
 		$cve = array();
@@ -602,12 +729,18 @@ class ADC_Security_Vulnerabilities {
 			}
 		}
 
+		$operator = $vulnerability['operator'] ?? array();
+		$unfixed  = ! empty( $operator['unfixed'] );
+		// Only a strict upper bound identifies a specific version outside the range.
+		$fixed = ! $unfixed && 'lt' === ( $operator['max_operator'] ?? null ) ? ( $operator['max_version'] ?? '' ) : '';
+
 		return array(
-			'cve'      => array_values( array_unique( $cve ) ),
-			'title'    => isset( $vulnerability['name'] ) ? (string) $vulnerability['name'] : '',
-			'score'    => $score,
-			'severity' => $severity,
-			'unfixed'  => ! empty( $vulnerability['operator']['unfixed'] ),
+			'cve'           => array_values( array_unique( $cve ) ),
+			'title'         => isset( $vulnerability['name'] ) ? (string) $vulnerability['name'] : '',
+			'score'         => $score,
+			'severity'      => $severity,
+			'unfixed'       => $unfixed,
+			'fixed_version' => is_string( $fixed ) ? $fixed : '',
 		);
 	}
 
@@ -624,10 +757,13 @@ class ADC_Security_Vulnerabilities {
 			$ids = __( 'Known vulnerability', 'adc-security' );
 		}
 
-		if ( $match['unfixed'] ) {
+		if ( '' !== $match['fixed_version'] ) {
+			/* translators: %s: first version outside the affected range. */
+			$suffix = sprintf( __( 'fixed in %s', 'adc-security' ), $match['fixed_version'] );
+		} elseif ( $match['unfixed'] ) {
 			$suffix = __( 'no fixed version published yet', 'adc-security' );
 		} else {
-			$suffix = __( 'fixed in a newer release', 'adc-security' );
+			$suffix = __( 'install the latest update', 'adc-security' );
 		}
 
 		if ( '' !== $match['score'] ) {

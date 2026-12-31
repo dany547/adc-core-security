@@ -550,6 +550,11 @@
     display: inline;
 }
 
+.adc-scan-form {
+    margin-left: 6px;
+    vertical-align: middle;
+}
+
 .adc-mb-10 {
     margin-bottom: 10px;
 }

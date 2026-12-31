@@ -90,6 +90,14 @@ function update_option( $name, $value, $autoload = null ) {
 	$GLOBALS['test_state']['options'][ $name ] = $value;
 	return true;
 }
+function wp_using_ext_object_cache() {
+	return false;
+}
+function wp_cache_delete( $key, $group ) {}
+function wp_cache_get( $key, $group, $force = false ) {
+	return false;
+}
+
 function get_transient( $key ) {
 	$state = $GLOBALS['test_state']['transients'];
 	if ( ! isset( $state[ $key ] ) ) {
@@ -260,6 +268,7 @@ class ADC_Security_Ip {
 }
 
 require_once dirname( __DIR__ ) . '/includes/class-adc-security-login.php';
+require_once dirname( __DIR__ ) . '/includes/class-adc-security-rate-limit.php';
 
 $failures = 0;
 $check    = static function ( $label, $condition ) use ( &$failures ) {

@@ -437,14 +437,13 @@ class ADC_Security_Woocommerce {
 			return;
 		}
 
-		$now       = microtime( true );
 		$window    = $this->order_window_seconds();
 		$email_key = $this->email_counter_key( 'adc_woo_fail_mail_', (string) $order->get_billing_email() );
 
-		$this->bump_counter( $this->ip_counter_key( 'adc_woo_fail_ip_', $ip ), $now, $window );
+		$this->bump_counter( $this->ip_counter_key( 'adc_woo_fail_ip_', $ip ), $window );
 
 		if ( '' !== $email_key ) {
-			$this->bump_counter( $email_key, $now, $window );
+			$this->bump_counter( $email_key, $window );
 		}
 	}
 
@@ -680,16 +679,15 @@ class ADC_Security_Woocommerce {
 			return;
 		}
 
-		$now      = microtime( true );
 		$window   = $this->order_window_seconds();
 		$identity = $this->build_identity( $order );
 		$email    = ADC_Security_Woo_Rules::normalize_email( $this->identity_value( $identity, 'email' ) );
 
-		$this->bump_counter( $this->ip_counter_key( 'adc_woo_ord_ip_', $ip ), $now, $window );
+		$this->bump_counter( $this->ip_counter_key( 'adc_woo_ord_ip_', $ip ), $window );
 
 		foreach ( $this->identity_order_keys( $identity ) as $key ) {
 			if ( '' !== $key ) {
-				$this->bump_counter( $key, $now, $window, $email );
+				$this->bump_counter( $key, $window, $email );
 			}
 		}
 
@@ -1216,7 +1214,7 @@ class ADC_Security_Woocommerce {
 	 * @return bool
 	 */
 	private function honeypot_filled() {
-		return ! empty( $_POST[ self::HONEYPOT_FIELD ] ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
+		return isset( $_POST[ self::HONEYPOT_FIELD ] ) && '' !== $_POST[ self::HONEYPOT_FIELD ]; // phpcs:ignore WordPress.Security.NonceVerification.Missing
 	}
 
 	/**
@@ -1474,6 +1472,15 @@ class ADC_Security_Woocommerce {
 	 */
 	private function email_counter_key( $prefix, $email ) {
 		$normalized = ADC_Security_Woo_Rules::normalize_email( $email );
+		$at         = strrpos( $normalized, '@' );
+		if ( false !== $at ) {
+			$domain = substr( $normalized, $at + 1 );
+			$local  = explode( '+', substr( $normalized, 0, $at ), 2 )[0];
+			if ( 'gmail.com' === $domain || 'googlemail.com' === $domain ) {
+				$local = str_replace( '.', '', $local );
+			}
+			$normalized = $local . '@' . $domain;
+		}
 
 		return '' !== $normalized ? $prefix . md5( $normalized ) : '';
 	}
@@ -1790,17 +1797,17 @@ class ADC_Security_Woocommerce {
 	 * Bump a fixed-window counter stored in a transient.
 	 *
 	 * @param string $key            Transient key.
-	 * @param float  $now            Current timestamp.
 	 * @param int    $window_seconds Window length in seconds.
 	 * @param string $identity       Optional identity to track inside the window.
 	 * @return array Fresh counter state.
 	 */
-	private function bump_counter( $key, $now, $window_seconds, $identity = '' ) {
-		$state = ADC_Security_Woo_Rules::bump_window( get_transient( $key ), $now, $window_seconds, $identity );
+	private function bump_counter( $key, $window_seconds, $identity = '' ) {
+		return ADC_Security_Rate_Limit::with_lock( $key, static function () use ( $key, $window_seconds, $identity ) {
+			$state = ADC_Security_Woo_Rules::bump_window( ADC_Security_Rate_Limit::get_fresh_transient( $key ), microtime( true ), $window_seconds, $identity );
+			set_transient( $key, $state, $window_seconds );
 
-		set_transient( $key, $state, $window_seconds );
-
-		return $state;
+			return $state;
+		} );
 	}
 
 	/**
@@ -1813,7 +1820,7 @@ class ADC_Security_Woocommerce {
 	 * @param float  $now            Current timestamp.
 	 * @param int    $window_seconds Window length in seconds.
 	 * @param int    $limit          Allowed requests per window.
-	 * @return array{exceeded:bool,count:int} Result plus the previous attempt count.
+	 * @return array{exceeded:bool,count:int} Result plus the current attempt count.
 	 */
 	private function consume_attempt( $key, $now, $window_seconds, $limit ) {
 		$state = get_transient( $key );
@@ -1826,12 +1833,19 @@ class ADC_Security_Woocommerce {
 			);
 		}
 
-		$this->bump_counter( $key, $now, $window_seconds );
+		return ADC_Security_Rate_Limit::with_lock( $key, static function () use ( $key, $window_seconds, $limit ) {
+			$state = ADC_Security_Rate_Limit::get_fresh_transient( $key );
+			$now   = microtime( true );
+			$count = ADC_Security_Woo_Rules::window_count( $state, $now, $window_seconds );
+			if ( ADC_Security_Woo_Rules::is_over_limit( $count, $limit ) ) {
+				return array( 'exceeded' => true, 'count' => $count );
+			}
 
-		return array(
-			'exceeded' => false,
-			'count'    => $count + 1,
-		);
+			$state = ADC_Security_Woo_Rules::bump_window( $state, $now, $window_seconds );
+			set_transient( $key, $state, $window_seconds );
+
+			return array( 'exceeded' => false, 'count' => $state['count'] );
+		} );
 	}
 
 	/**

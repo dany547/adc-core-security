@@ -277,12 +277,93 @@ class ADC_Security_Rate_Limit {
 		if ( '' === $bucket_id ) {
 			$bucket_id = $ip;
 		}
-		$key         = 'adc_rl_' . $name . '_' . md5( $bucket_id );
-		$step        = self::step( get_transient( $key ), microtime( true ), $capacity, $refill_secs );
+		$key  = 'adc_rl_' . $name . '_' . md5( $bucket_id );
+		$step = self::step( get_transient( $key ), microtime( true ), $capacity, $refill_secs );
+		if ( ! $step['allowed'] ) {
+			return false;
+		}
 
-		set_transient( $key, $step['bucket'], $capacity * $refill_secs );
+		return self::with_lock( $key, static function () use ( $key, $capacity, $refill_secs ) {
+			$step = self::step( self::get_fresh_transient( $key ), microtime( true ), $capacity, $refill_secs );
+			if ( $step['allowed'] ) {
+				set_transient( $key, $step['bucket'], $capacity * $refill_secs );
+			}
 
-		return $step['allowed'];
+			return $step['allowed'];
+		} );
+	}
+
+	/**
+	 * Serialize a counter update when the database supports advisory locks.
+	 *
+	 * @param string   $key      Unique key for the counter being updated.
+	 * @param callable $callback Counter read/modify/write only; must not exit.
+	 * @return mixed The callback's result.
+	 */
+	public static function with_lock( $key, callable $callback ) {
+		global $wpdb;
+		static $running = false;
+
+		if ( $running ) {
+			return $callback();
+		}
+
+		$running = true;
+		$locked  = false;
+		$db      = $wpdb;
+
+		try {
+			if ( $db && defined( 'DB_NAME' ) ) {
+				$name       = 'adc_' . md5( DB_NAME . $db->prefix . $key );
+				$suppressed = $db->suppress_errors();
+				try {
+					$locked = '1' === (string) $db->get_var( $db->prepare( 'SELECT GET_LOCK(%s, 1)', $name ) );
+				} catch ( Throwable $error ) {
+					// A DB drop-in may throw instead of returning null. Fall back unlocked.
+				} finally {
+					$db->suppress_errors( $suppressed );
+				}
+			}
+
+			return $callback();
+		} finally {
+			if ( $locked ) {
+				$suppressed = $db->suppress_errors();
+				try {
+					$db->get_var( $db->prepare( 'SELECT RELEASE_LOCK(%s)', $name ) );
+				} catch ( Throwable $error ) {
+					// Do not hide a callback error or change its result if the DB is gone.
+				} finally {
+					$db->suppress_errors( $suppressed );
+				}
+			}
+			$running = false;
+		}
+	}
+
+	/**
+	 * Read a counter after acquiring its lock, bypassing pre-lock cache entries.
+	 *
+	 * @param string $key Transient key.
+	 * @return mixed Transient value or false if unavailable.
+	 */
+	public static function get_fresh_transient( $key ) {
+		if ( wp_using_ext_object_cache() ) {
+			return wp_cache_get( $key, 'transient', true );
+		}
+
+		$value_key   = '_transient_' . $key;
+		$timeout_key = '_transient_timeout_' . $key;
+		wp_cache_delete( $value_key, 'options' );
+		wp_cache_delete( $timeout_key, 'options' );
+
+		$missing = wp_cache_get( 'notoptions', 'options' );
+		if ( isset( $missing[ $value_key ] ) || isset( $missing[ $timeout_key ] ) ) {
+			unset( $missing[ $value_key ], $missing[ $timeout_key ] );
+			wp_cache_set( 'notoptions', $missing, 'options' );
+		}
+
+		return get_transient( $key );
 	}
 
 	/**

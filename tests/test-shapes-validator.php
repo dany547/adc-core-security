@@ -317,6 +317,58 @@ if ( 'motion' !== val_run( $stored, $off_spot )['code'] ) {
 }
 
 // -----------------------------------------------------------------------------
+// 11. Keyboard-placed piece dragged by pointer:
+//     - Old buggy payload (keyboard 2-point gesture + pointer gesture with m='p') fails.
+//     - Pointer chain starting from an anchor (not the tray cell) fails.
+//     - Returning the piece to the tray and dragging it from the tray cell (mixed 'k' + 'p'
+//       answer) produces a payload accepted by the unmodified validator.
+// -----------------------------------------------------------------------------
+list( $stored, $pointer_answer ) = val_ideal( 19, 5, 'p' );
+$stored['created']               = SHAPES_VALIDATOR_NOW - 10;
+$key_answer                      = val_keyboard_answer( $stored, 200, 350, 400 );
+
+// Find pointer entry for piece 0.
+$ptr_entry_0 = null;
+foreach ( $pointer_answer['p'] as $entry ) {
+	if ( 0 === $entry['i'] ) {
+		$ptr_entry_0 = $entry;
+		break;
+	}
+}
+
+// Old buggy shape: m='p' with keyboard 2-point gesture followed by pointer gesture.
+$buggy_mixed                 = $key_answer;
+$buggy_mixed['p'][0]['m']    = 'p';
+$buggy_mixed['p'][0]['g'][]  = $ptr_entry_0['g'][0];
+if ( 'malformed' !== val_run( $stored, $buggy_mixed )['code'] ) {
+	val_fail( 'appending pointer gesture to keyboard chain should be rejected as malformed' );
+}
+
+// Starting a pointer chain from a board anchor instead of the tray cell is rejected.
+$anchor_start_chain = $ptr_entry_0['g'][0];
+$other_anchor       = $stored['anchors'][ $key_answer['p'][1]['a'] ];
+$anchor_start_chain[0][0] = shapes_norm_x( $other_anchor['x'] );
+$anchor_start_chain[0][1] = shapes_norm_y( $other_anchor['y'] );
+$off_tray_mixed              = $key_answer;
+$off_tray_mixed['p'][0]['m'] = 'p';
+$off_tray_mixed['p'][0]['g'] = array( $anchor_start_chain );
+$off_tray_res                = val_run( $stored, $off_tray_mixed );
+if ( 'motion' !== $off_tray_res['code'] || 'chain start off tray' !== $off_tray_res['reason'] ) {
+	val_fail( 'pointer chain starting off tray must fail with chain start off tray', $off_tray_res['code'] . ' / ' . $off_tray_res['reason'] );
+}
+
+// Resulting payload after returnToTray() + fresh pointer drag from tray cell:
+// remaining pieces stay mode 'k', piece 0 has mode 'p' starting at its tray cell.
+$returned_mixed              = $key_answer;
+$returned_mixed['p'][0]['m'] = 'p';
+$returned_mixed['p'][0]['a'] = $ptr_entry_0['a'];
+$returned_mixed['p'][0]['g'] = $ptr_entry_0['g'];
+$mixed_res                   = val_run( $stored, $returned_mixed );
+if ( true !== $mixed_res['ok'] ) {
+	val_fail( 'mixed answer after returning keyboard piece to tray and dragging failed', $mixed_res['code'] . ' / ' . $mixed_res['reason'] );
+}
+
+// -----------------------------------------------------------------------------
 // Report.
 // -----------------------------------------------------------------------------
 if ( ! empty( $GLOBALS['val_failures'] ) ) {

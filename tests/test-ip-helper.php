@@ -65,6 +65,9 @@ $reliable_cases = array(
 	// Header configured, request really comes from a trusted proxy.
 	array( 'header plus matching proxy', array( 'REMOTE_ADDR' => '203.0.113.7', 'HTTP_CF_CONNECTING_IP' => '198.51.100.9' ), 'CF-Connecting-IP', array( '203.0.113.7' ), true ),
 	array( 'header plus proxy CIDR', array( 'REMOTE_ADDR' => '10.1.2.3', 'HTTP_X_FORWARDED_FOR' => '198.51.100.9' ), 'X-Forwarded-For', array( '10.0.0.0/8' ), true ),
+	// The web server already restored the visitor's address into REMOTE_ADDR.
+	array( 'restored CF address', array( 'REMOTE_ADDR' => '198.51.100.9', 'HTTP_CF_CONNECTING_IP' => '198.51.100.9', 'HTTP_X_FORWARDED_FOR' => '198.51.100.9, 203.0.113.7' ), '', array(), true ),
+	array( 'restored address, one header differs', array( 'REMOTE_ADDR' => '198.51.100.9', 'HTTP_CF_CONNECTING_IP' => '198.51.100.9', 'HTTP_X_REAL_IP' => '1.2.3.4' ), '', array(), false ),
 	// No forwarding headers at all.
 	array( 'no headers', array( 'REMOTE_ADDR' => '198.51.100.9' ), '', array(), true ),
 	array( 'no headers with setting', array( 'REMOTE_ADDR' => '198.51.100.9' ), 'CF-Connecting-IP', array( '203.0.113.7' ), true ),

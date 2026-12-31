@@ -206,6 +206,7 @@ class ADC_Security_Shapes_Captcha {
 				'onSpot'        => __( 'Over a spot. Press Enter to place it.', 'adc-security' ),
 				'noSpot'        => __( 'No free spot in that direction.', 'adc-security' ),
 				'lost'          => __( 'The line slipped. Drag it again.', 'adc-security' ),
+				'returned'      => __( 'Line returned to the tray. Drag it from there.', 'adc-security' ),
 				'tooMany'       => __( 'Line moved too many times; it went back to the tray.', 'adc-security' ),
 				'complete'      => __( 'All lines placed. You can send the form.', 'adc-security' ),
 				'incomplete'    => __( 'Place all lines before sending the form.', 'adc-security' ),
@@ -527,6 +528,10 @@ class ADC_Security_Shapes_Captcha {
 	/**
 	 * Verify the text-question fallback (math captcha).
 	 *
+	 * Issuing charges the shapes_fb bucket; answers use a separate bucket so a
+	 * visitor gets the full configured number of tries while direct POSTs
+	 * without requesting a question are still rate-limited.
+	 *
 	 * @param array $post Unslashed POST data.
 	 * @return true|WP_Error
 	 */
@@ -535,7 +540,7 @@ class ADC_Security_Shapes_Captcha {
 		if ( '' !== $ip && ! ADC_Security_Ip::is_allowlisted( $ip ) ) {
 			$rate   = self::setting( $this->options, 'shapes_fallback_rate' );
 			$refill = max( 1, (int) round( 600 / $rate ) );
-			if ( ! ADC_Security_Rate_Limit::consume_token( 'shapes_fb', $ip, $rate, $refill ) ) {
+			if ( ! ADC_Security_Rate_Limit::consume_token( 'shapes_fb_ans', $ip, $rate, $refill ) ) {
 				self::log_event( 'rate_limited', 'shapes_fallback', $ip, self::severity_warning() );
 				return $this->error( 'rate_limited' );
 			}

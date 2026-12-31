@@ -15,8 +15,8 @@
  *    author__in/author__not_in in JSON/body caught; separate query/body/JSON
  *    validation (benign body cannot mask bad query, including batch); valid
  *    int lists and REST "author" allowed.
- * 5. IP reliability: never persists monitor_since on ip_unreliable; keeps
- *    per-request monitor downgrade.
+ * 5. IP reliability: learn only from verified admins, keep IP enforcement
+ *    independent of untrusted headers, and never write monitor_since.
  * 6. Probe paths: subdirectory home path stripped; IPv6 /64 bucketing.
  * 7. Comment shortcode escape (GHSA-cr2m-2j4r-3v3x): preprocess_comment
  *    (slashed) and rest_preprocess_comment (raw); 403 / WP_Error 403; logs
@@ -49,6 +49,18 @@ class ADC_Test_Die_Exception extends RuntimeException {
 	public function __construct( $message, $status = 403 ) {
 		parent::__construct( $message );
 		$this->status = (int) $status;
+	}
+}
+
+class WP_Query {
+	public function is_main_query() {
+		return true;
+	}
+	public function is_search() {
+		return true;
+	}
+	public function get( $key ) {
+		return 's' === $key ? 'sample query' : null;
 	}
 }
 
@@ -231,7 +243,7 @@ function adc_test_reset( array $overrides = array() ) {
 	$_POST                       = array();
 	$_COOKIE                     = array();
 	$_SERVER                     = array(
-		'REMOTE_ADDR' => '198.51.100.10',
+		'REMOTE_ADDR' => '8.8.4.4',
 		'REQUEST_URI' => '/',
 		'SCRIPT_NAME' => '/index.php',
 		'PHP_SELF'    => '/index.php',
@@ -243,12 +255,21 @@ function get_option( $name, $default = false ) {
 	global $adc_state;
 	return array_key_exists( $name, $adc_state['options'] ) ? $adc_state['options'][ $name ] : $default;
 }
-function update_option( $name, $value ) {
+function update_option( $name, $value, $autoload = null ) {
+	$GLOBALS['adc_state']['option_autoload'][ $name ] = $autoload;
 	global $adc_state;
 	$adc_state['options'][ $name ] = $value;
 	++$adc_state['option_writes'];
 	return true;
 }
+function wp_using_ext_object_cache() {
+	return false;
+}
+function wp_cache_delete( $key, $group ) {}
+function wp_cache_get( $key, $group ) {
+	return false;
+}
+
 function get_transient( $key ) {
 	global $adc_state;
 	return array_key_exists( $key, $adc_state['transients'] ) ? $adc_state['transients'][ $key ] : false;
@@ -430,6 +451,7 @@ function wp_safe_redirect( $location ) {
 }
 
 require_once ABSPATH . 'includes/class-adc-security-ip.php';
+require_once ABSPATH . 'includes/class-adc-security-rate-limit.php';
 require_once ABSPATH . 'includes/class-adc-security-firewall-registry.php';
 require_once ABSPATH . 'includes/class-adc-security-firewall-matchers.php';
 require_once ABSPATH . 'includes/class-adc-security-firewall-engine.php';
@@ -799,7 +821,85 @@ $assert( 0 === $adc_state['option_writes'], 'ip_unreliable must never trigger up
 $saved = get_option( ADC_Security_Firewall_Rules::OPTION_NAME );
 $assert( empty( $saved['monitor_since'] ), 'monitor_since must not be persisted due to ip_unreliable.' );
 $eff = ADC_Security_Firewall_Rules::get_effective_status( ADC_Security_Firewall_Rules::RULE_PROBE );
-$assert( 'monitor' === $eff['state'], 'ip_unreliable must still downgrade generic rules to monitor for the request.' );
+$assert( 'monitor' === $eff['state'], 'Without a stored state, forwarding headers must still downgrade generic rules.' );
+
+$learner = array( 'ADC_Security_Ip', 'learn_proxy_state' );
+$admin_hooks = array_filter( $adc_state['hooks'], static function ( $hook ) {
+	return 'admin_init' === $hook['tag'];
+} );
+$assert( in_array( $learner, array_column( $admin_hooks, 'callback' ), true ), 'The proxy learner must run on admin_init.' );
+$pagenow = 'index.php';
+$adc_state['caps']['manage_options'] = true;
+$learner();
+$assert( false === get_option( 'adc_security_proxy_state' ), 'An unauthenticated request cannot teach the proxy state.' );
+$adc_state['logged_in'] = true;
+$adc_state['caps']['manage_options'] = false;
+$learner();
+$assert( false === get_option( 'adc_security_proxy_state' ), 'A user without manage_options cannot teach the proxy state.' );
+$adc_state['caps']['manage_options'] = true;
+foreach ( array( 'admin-ajax.php', 'admin-post.php' ) as $endpoint ) {
+	$pagenow = $endpoint;
+	$learner();
+	$assert( false === get_option( 'adc_security_proxy_state' ), 'The proxy learner must ignore ' . $endpoint );
+}
+$pagenow = 'index.php';
+$learner();
+$state = get_option( 'adc_security_proxy_state' );
+$assert( false === $state['reliable'] && is_int( $state['checked_at'] ) && true === $adc_state['option_autoload']['adc_security_proxy_state'], 'A verified admin must learn and autoload the proxy state.' );
+$learner();
+$assert( 1 === $adc_state['option_writes'], 'Relearning an unchanged proxy state must not write the option.' );
+
+unset( $_SERVER['HTTP_X_FORWARDED_FOR'] );
+$adc_state['logged_in'] = false;
+$adc_state['is_404']   = true;
+$_SERVER['REQUEST_URI'] = '/.env';
+set_transient( ADC_Security_Firewall_Rules::PROBE_TRIP_TRANSIENT . md5( $_SERVER['REMOTE_ADDR'] ), 1 );
+$fw = new ADC_Security_Firewall_Rules();
+$fw->register();
+$fw->guard_probe_paths();
+$last_match = end( ADC_Security_Events::$logged );
+$assert( 'monitor' === ( $last_match['context']['action'] ?? '' ), 'Stored unreliable state must log but not block even without forwarding headers.' );
+
+$adc_state['logged_in'] = true;
+$learner();
+$adc_state['logged_in'] = false;
+set_transient( 'adc_rl_search_' . md5( $_SERVER['REMOTE_ADDR'] ), array( 'tokens' => 0, 'updated' => microtime( true ) ) );
+foreach ( array( 'HTTP_CF_CONNECTING_IP', 'HTTP_X_FORWARDED_FOR', 'HTTP_X_REAL_IP', 'HTTP_TRUE_CLIENT_IP' ) as $key ) {
+	$_SERVER[ $key ] = '1.2.3.4';
+	$fw = new ADC_Security_Firewall_Rules();
+	$fw->register();
+	$blocked = false;
+	try {
+		$fw->guard_probe_paths();
+	} catch ( ADC_Test_Die_Exception $error ) {
+		$blocked = 429 === $error->status;
+	}
+	$assert( $blocked, 'A visitor header must not disable probe blocking after learning: ' . $key );
+	$blocked = false;
+	try {
+		$fw->guard_anonymous_search( new WP_Query() );
+	} catch ( ADC_Test_Die_Exception $error ) {
+		$blocked = 429 === $error->status;
+	}
+	$assert( $blocked, 'A visitor header must not disable search limiting after learning: ' . $key );
+	unset( $_SERVER[ $key ] );
+}
+
+foreach ( array( '', '10.0.0.1', '::ffff:127.0.0.1', '203.0.113.1' ) as $remote ) {
+	$_SERVER['REMOTE_ADDR'] = $remote;
+	$assert( ! ADC_Security_Ip::is_client_ip_reliable(), 'Stored reliable state cannot override an unusable peer address.' );
+}
+
+$_SERVER['REMOTE_ADDR'] = '8.8.4.4';
+$_SERVER['HTTP_X_REAL_IP'] = '1.2.3.4';
+$adc_state['options']['adc_security_options'] = array( 'trusted_proxy_header' => 'X-Real-IP', 'trusted_proxies' => '10.0.0.0/8' );
+$assert( ! ADC_Security_Ip::is_client_ip_reliable(), 'A changed proxy config invalidates the previously learned state.' );
+$_SERVER['REMOTE_ADDR'] = '10.0.0.1';
+$adc_state['logged_in'] = true;
+$learner();
+$assert( $state['config'] !== get_option( 'adc_security_proxy_state' )['config'] && ADC_Security_Ip::is_client_ip_reliable(), 'A trusted private proxy may resolve an address and teach the new config.' );
+unset( $_SERVER['HTTP_X_REAL_IP'] );
+$assert( ! ADC_Security_Ip::is_client_ip_reliable(), 'A trusted proxy without its configured header is still unreliable.' );
 
 // -------------------------------------------------------------------------
 // 6. Probe paths: subdirectory install + IPv6 /64 bucketing
@@ -818,11 +918,11 @@ $fw->register();
 
 // 8 requests from distinct IPv6 host addresses inside the same /64 must share one bucket and trip!
 for ( $i = 1; $i <= 8; $i++ ) {
-	$_SERVER['REMOTE_ADDR'] = '2001:db8:abcd:1234::' . $i;
+	$_SERVER['REMOTE_ADDR'] = '2606:4700:abcd:1234::' . $i;
 	$fw->guard_probe_paths();
 }
 // 9th request from yet another address in the same /64 must be blocked with 429!
-$_SERVER['REMOTE_ADDR'] = '2001:db8:abcd:1234::999';
+$_SERVER['REMOTE_ADDR'] = '2606:4700:abcd:1234::999';
 $blocked_probe          = false;
 try {
 	$fw->guard_probe_paths();
