@@ -40,7 +40,10 @@ class ADC_Security_Cron_Health {
 	 * @param string $hook One of the MONITORED keys.
 	 */
 	public static function record( $hook ) {
-		$log          = get_option( self::OPTION, array() );
+		$log = get_option( self::OPTION, array() );
+		if ( ! is_array( $log ) ) {
+			$log = array();
+		}
 		$log[ $hook ] = time();
 		update_option( self::OPTION, $log, false );
 	}
@@ -49,7 +52,10 @@ class ADC_Security_Cron_Health {
 	 * @return array Map of hook => {next_scheduled, last_run, overdue}.
 	 */
 	public static function get_status() {
-		$log    = get_option( self::OPTION, array() );
+		$log = get_option( self::OPTION, array() );
+		if ( ! is_array( $log ) ) {
+			$log = array();
+		}
 		$status = array();
 
 		foreach ( self::MONITORED as $hook => $interval ) {

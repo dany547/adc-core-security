@@ -26,7 +26,7 @@ $plain = 'JBSWY3DPEHPK3PXP';
 $encrypted = ADC_Security_2fa::encrypt( $plain );
 $expected_prefix = function_exists( 'sodium_crypto_secretbox' ) ? 'sodium2:' : 'openssl2:';
 if ( 0 !== strpos( $encrypted, $expected_prefix ) ) {
-	$fail( "encrypt() did not produce the $expected_prefix format: $encrypted" );
+	$fail( "encrypt() did not produce the $expected_prefix format." );
 }
 if ( $plain !== ADC_Security_2fa::decrypt( $encrypted ) ) {
 	$fail( 'Round-trip through encrypt()/decrypt() failed.' );
@@ -38,7 +38,8 @@ if ( ADC_Security_2fa::is_legacy_ciphertext( $encrypted ) ) {
 // Encrypt-then-MAC path (openssl2) round-trips explicitly.
 $openssl_v2 = new ReflectionMethod( ADC_Security_2fa::class, 'encrypt_openssl_v2' );
 $openssl_v2->setAccessible( true );
-$value = $openssl_v2->invoke( null, $plain );
+$v2_key = hash_hmac( 'sha256', wp_salt( 'auth' ) . '|' . wp_salt( 'secure_auth' ), 'adc-security-totp-v2', true );
+$value = $openssl_v2->invoke( null, $plain, $v2_key );
 if ( 0 !== strpos( $value, 'openssl2:' ) || $plain !== ADC_Security_2fa::decrypt( $value ) ) {
 	$fail( 'openssl2 round-trip failed.' );
 }
@@ -96,6 +97,13 @@ foreach ( array( '', 'nocolon', 'sodium2:!!!', 'openssl2:AAAA', 'unknown:AAAA', 
 	if ( '' !== ADC_Security_2fa::decrypt( $junk ) ) {
 		$fail( "decrypt() returned data for malformed input '$junk'." );
 	}
+}
+
+// A replacement key can be used without changing the salts of this request.
+$replacement_key = hash( 'sha256', 'fixture replacement', true );
+$replacement     = ADC_Security_2fa::encrypt( $plain, $replacement_key );
+if ( '' !== ADC_Security_2fa::decrypt( $replacement ) || $plain !== ADC_Security_2fa::decrypt( $replacement, $replacement_key ) ) {
+	$fail( 'An explicit replacement key did not isolate the new ciphertext from the current salts.' );
 }
 
 fwrite( STDOUT, "2FA crypto tests passed.\n" );

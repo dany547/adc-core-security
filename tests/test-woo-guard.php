@@ -226,7 +226,7 @@ class WP_Query {
 		return true;
 	}
 }
-class WP_REST_Request {
+class WP_REST_Request implements ArrayAccess {
 	private $method;
 	private $params;
 	private $route = '';
@@ -243,11 +243,21 @@ class WP_REST_Request {
 	public function get_route() {
 		return $this->route;
 	}
+	#[\ReturnTypeWillChange]
 	public function offsetExists( $key ) {
 		return isset( $this->params[ $key ] );
 	}
+	#[\ReturnTypeWillChange]
 	public function offsetGet( $key ) {
 		return isset( $this->params[ $key ] ) ? $this->params[ $key ] : null;
+	}
+	#[\ReturnTypeWillChange]
+	public function offsetSet( $key, $value ) {
+		$this->params[ $key ] = $value;
+	}
+	#[\ReturnTypeWillChange]
+	public function offsetUnset( $key ) {
+		unset( $this->params[ $key ] );
 	}
 }
 class WC_Session {
@@ -345,6 +355,19 @@ class ADC_Security_Ip {
 	}
 	public static function is_allowlisted( $ip ) {
 		return ! empty( $GLOBALS['test_state']['allowlisted'] );
+	}
+	public static function bucket_id( $ip ) {
+		$packed = @inet_pton( (string) $ip );
+		if ( false === $packed ) {
+			return '';
+		}
+		if ( 16 === strlen( $packed ) && "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff" === substr( $packed, 0, 12 ) ) {
+			$packed = substr( $packed, 12, 4 );
+		}
+		if ( 16 === strlen( $packed ) ) {
+			return inet_ntop( substr( $packed, 0, 8 ) . str_repeat( "\0", 8 ) ) . '/64';
+		}
+		return inet_ntop( $packed );
 	}
 }
 class ADC_Security_Events {
@@ -463,6 +486,8 @@ $check( 'classic checkout validation hook registered', isset( $hooks['woocommerc
 $check( 'store API validation hook registered', isset( $hooks['woocommerce_store_api_checkout_update_customer_from_request'] ) );
 $check( 'classic order recording hook registered', isset( $hooks['woocommerce_checkout_order_created'] ) );
 $check( 'store API order recording hook registered', isset( $hooks['woocommerce_store_api_checkout_order_processed'] ) );
+$check( 'classic order-pay throttle hook registered', isset( $hooks['woocommerce_before_pay_action'] ) );
+$check( 'add-payment-method throttle hook registered', isset( $hooks['woocommerce_add_payment_method_form_is_valid'] ) );
 $check( 'order security metabox registered', isset( $hooks['add_meta_boxes'] ) );
 $check( 'store API add-to-cart stamp hook registered', isset( $hooks['woocommerce_store_api_validate_add_to_cart'] ) );
 $check( 'classic checkout honeypot rendered', isset( $hooks['woocommerce_checkout_before_customer_details'] ) );
@@ -504,10 +529,12 @@ $check( 'checkout attempt throttle blocks', in_array( 'adc_security_rate_limit',
 
 // Order velocity: two orders from this IP with a limit of 2.
 $reset( array( 'woo_order_ip_limit' => 2 ) );
-$order        = new WC_Order();
-$order->email = 'buyer@example.com';
+$order         = new WC_Order();
+$order->email  = 'buyer@example.com';
+$order2        = new WC_Order();
+$order2->email = 'buyer@example.com';
 $woo->record_order( $order );
-$woo->record_order( $order );
+$woo->record_order( $order2 );
 $errors = new WP_Error();
 $woo->validate_classic_checkout( array( 'billing_email' => 'buyer@example.com' ), $errors );
 $check( 'order velocity per IP blocks', in_array( 'adc_security_order_limit_ip', $errors->get_error_codes(), true ) );
@@ -515,11 +542,45 @@ $check( 'order IP meta stored for fraud review', '203.0.113.10' === $order->meta
 
 $reset( array( 'woo_order_email_limit' => 1 ) );
 $GLOBALS['test_state']['ip'] = '198.51.100.5';
-$woo->record_order( $order );
+$email_order                 = new WC_Order();
+$email_order->email          = 'buyer@example.com';
+$woo->record_order( $email_order );
 $errors = new WP_Error();
 $woo->validate_classic_checkout( array( 'billing_email' => 'buyer@example.com' ), $errors );
 $check( 'order velocity per email blocks', in_array( 'adc_security_order_limit_email', $errors->get_error_codes(), true ) );
 $GLOBALS['test_state']['ip'] = '203.0.113.10';
+
+// Payment retries on the same order must not double-count or overwrite the original order IP.
+$reset(
+	array(
+		'woo_order_ip_limit'      => 2,
+		'woo_order_email_limit'   => 2,
+		'woo_order_phone_limit'   => 2,
+		'woo_order_address_limit' => 2,
+	)
+);
+$retry_order           = new WC_Order();
+$retry_order->email    = 'retry@example.com';
+$retry_order->phone    = '+40 (721) 555-666';
+$retry_order->address  = 'Str. Retry 12, Ap. 1';
+$retry_order->postcode = '020202';
+$woo->record_order( $retry_order );
+$GLOBALS['test_state']['ip'] = '198.51.100.77';
+$woo->record_order( $retry_order );
+$woo->record_order( $retry_order );
+$GLOBALS['test_state']['ip'] = '203.0.113.10';
+$errors = new WP_Error();
+$woo->validate_classic_checkout(
+	array(
+		'billing_email'     => 'retry@example.com',
+		'billing_phone'     => '+40 (721) 555-666',
+		'billing_address_1' => 'Str. Retry 12, Ap. 1',
+		'billing_postcode'  => '020202',
+	),
+	$errors
+);
+$check( 'record_order does not recount the same order on payment retries', array() === $errors->errors );
+$check( 'record_order preserves the original order IP on retries', '203.0.113.10' === $retry_order->meta['_adc_security_order_ip'] );
 
 // Minimum time on the checkout page (session stamp).
 $reset( array( 'woo_checkout_min_seconds' => 5 ) );
@@ -624,7 +685,12 @@ $woo->validate_classic_checkout(
 );
 $check( 'phone velocity blocks despite reformatting', in_array( 'adc_security_order_limit_phone', $errors->get_error_codes(), true ) );
 $reset( array( 'woo_order_phone_limit' => 0, 'woo_order_address_limit' => 1 ) );
-$woo->record_order( $order );
+$addr_order           = new WC_Order();
+$addr_order->email    = 'buyer@example.com';
+$addr_order->phone    = '+40 (721) 111-222';
+$addr_order->address  = 'Str. Exemplu 10, Ap. 3';
+$addr_order->postcode = '010101';
+$woo->record_order( $addr_order );
 
 $errors = new WP_Error();
 $woo->validate_classic_checkout(
@@ -804,10 +870,133 @@ $woo->validate_woo_registration( new WP_Error(), 'user', 'pass', 'ok@example.com
 $errors = $woo->validate_woo_registration( new WP_Error(), 'user', 'pass', 'ok@example.com' );
 $check( 'registration throttle per IP blocks', in_array( 'adc_security_registration_blocked', $errors->get_error_codes(), true ) );
 
+// My Account registration fires both woocommerce_process_registration_errors
+// and woocommerce_register_post (via wc_create_new_customer) in one request;
+// it must consume the rate limit only once.
+$reset( array( 'woo_registration_rate_limit' => 1 ) );
+$errors1 = $woo->validate_woo_registration( new WP_Error(), 'user', 'pass', '  User@Example.COM ' );
+$errors2 = $woo->validate_woo_registration_action( 'user', 'user@example.com', new WP_Error() );
+$check( 'My Account registration does not double-count across both hooks', array() === $errors1->errors && array() === $errors2->errors );
+$errors3 = $woo->validate_woo_registration( new WP_Error(), 'user2', 'pass', 'second@example.com' );
+$check( 'second My Account registration is blocked after limit of 1', in_array( 'adc_security_registration_blocked', $errors3->get_error_codes(), true ) );
+
+// Checkout account creation must not double-count across checkout validation
+// and woocommerce_register_post either.
+$reset( array( 'woo_registration_rate_limit' => 1 ) );
+$checkout_errors = new WP_Error();
+$woo->validate_classic_checkout( array( 'billing_email' => 'checkout@example.com', 'createaccount' => 1 ), $checkout_errors );
+$post_errors = $woo->validate_woo_registration_action( 'checkout', 'checkout@example.com', new WP_Error() );
+$check( 'checkout account creation does not double-count in register_post', array() === $checkout_errors->errors && array() === $post_errors->errors );
+
 $reset( array( 'woo_registration_disable_myaccount_form' => 1 ) );
 $errors = $woo->validate_woo_registration( new WP_Error(), 'user', 'pass', 'ok@example.com' );
 $check( 'disabled My Account form rejects direct POSTs', in_array( 'adc_security_registration_blocked', $errors->get_error_codes(), true ) );
 $check( 'My Account form option hidden on the frontend', 'no' === $woo->hide_myaccount_registration_option( 'yes' ) );
+
+// Disabling the My Account form must NOT block account creation during checkout.
+$reset(
+	array(
+		'woo_registration_disable_myaccount_form'    => 1,
+		'woo_registration_disable_checkout_accounts' => 0,
+	)
+);
+$checkout_errors = new WP_Error();
+$woo->validate_classic_checkout( array( 'billing_email' => 'buyer@example.com', 'createaccount' => 1 ), $checkout_errors );
+$register_post_errors = $woo->validate_woo_registration_action( 'buyer', 'buyer@example.com', new WP_Error() );
+$check( 'disabled My Account form allows classic checkout account creation', array() === $checkout_errors->errors && array() === $register_post_errors->errors );
+
+$direct_register_errors = $woo->validate_woo_registration_action( 'buyer2', 'buyer2@example.com', new WP_Error() );
+$check( 'disabled My Account form does not block direct wc_create_new_customer', array() === $direct_register_errors->errors );
+
+$store_customer        = new WC_Customer();
+$store_customer->email = 'storebuyer@example.com';
+$store_blocked         = false;
+try {
+	$woo->validate_store_api_checkout( $store_customer, new WP_REST_Request( 'POST', array( 'create_account' => true ) ) );
+} catch ( Exception $e ) {
+	$store_blocked = true;
+}
+$store_post_errors = $woo->validate_woo_registration_action( 'storebuyer', 'storebuyer@example.com', new WP_Error() );
+$check( 'disabled My Account form allows Store API checkout account creation', ! $store_blocked && array() === $store_post_errors->errors );
+
+// Classic order-pay and add-payment-method share the checkout attempt limit.
+$reset( array( 'woo_checkout_rate_limit' => 2 ) );
+$GLOBALS['test_state']['notices'] = array();
+ADC_Security_Events::$logged      = array();
+$pay_order                        = new WC_Order();
+$pay_order->email                 = 'payer@example.com';
+$woo->validate_classic_order_pay( $pay_order );
+$woo->validate_classic_order_pay( $pay_order );
+$check( 'classic order-pay allows attempts within the checkout limit', array() === $GLOBALS['test_state']['notices'] );
+$woo->validate_classic_order_pay( $pay_order );
+$check( 'classic order-pay blocks with an error notice above the limit', 1 === count( $GLOBALS['test_state']['notices'] ) && 'error' === $GLOBALS['test_state']['notices'][0]['type'] );
+$check( 'classic order-pay logs checkout blocked event', ! empty( ADC_Security_Events::$logged ) && 'woo_checkout_blocked' === ADC_Security_Events::$logged[0]['type'] && 'order-pay' === ADC_Security_Events::$logged[0]['args']['object'] );
+
+$reset( array( 'woo_checkout_rate_limit' => 1, 'woo_monitor_mode' => 1 ) );
+$GLOBALS['test_state']['notices'] = array();
+ADC_Security_Events::$logged      = array();
+$woo->validate_classic_order_pay( $pay_order );
+$woo->validate_classic_order_pay( $pay_order );
+$check( 'classic order-pay respects monitor mode without adding a notice', array() === $GLOBALS['test_state']['notices'] );
+$check( 'classic order-pay logs flagged event in monitor mode', ! empty( ADC_Security_Events::$logged ) && 'woo_checkout_flagged' === ADC_Security_Events::$logged[0]['type'] && 'order-pay' === ADC_Security_Events::$logged[0]['args']['object'] );
+
+$reset( array( 'woo_checkout_rate_limit' => 2 ) );
+$GLOBALS['test_state']['notices'] = array();
+ADC_Security_Events::$logged      = array();
+$check( 'add-payment-method skips already-invalid form without consuming a slot', false === $woo->validate_add_payment_method( false ) );
+$check( 'add-payment-method allows first attempt', true === $woo->validate_add_payment_method( true ) );
+$check( 'add-payment-method allows second attempt', true === $woo->validate_add_payment_method( true ) );
+$check( 'add-payment-method blocks above the limit', false === $woo->validate_add_payment_method( true ) );
+$check( 'add-payment-method adds an error notice when blocked', 1 === count( $GLOBALS['test_state']['notices'] ) && 'error' === $GLOBALS['test_state']['notices'][0]['type'] );
+$check( 'add-payment-method logs checkout blocked event', ! empty( ADC_Security_Events::$logged ) && 'woo_checkout_blocked' === ADC_Security_Events::$logged[0]['type'] && 'add-payment-method' === ADC_Security_Events::$logged[0]['args']['object'] );
+
+// Checkout, order-pay and add-payment-method share the same attempt bucket.
+$reset( array( 'woo_checkout_rate_limit' => 2 ) );
+$GLOBALS['test_state']['notices'] = array();
+$errors                           = new WP_Error();
+$woo->validate_classic_checkout( array( 'billing_email' => 'shared@example.com' ), $errors );
+$woo->validate_classic_order_pay( $pay_order );
+$check( 'shared checkout attempt limit blocks add-payment-method on third attempt', false === $woo->validate_add_payment_method( true ) );
+
+$reset( array( 'woo_checkout_rate_limit' => 1, 'woo_monitor_mode' => 1 ) );
+$GLOBALS['test_state']['notices'] = array();
+ADC_Security_Events::$logged      = array();
+$check( 'add-payment-method monitor mode allows first attempt', true === $woo->validate_add_payment_method( true ) );
+$check( 'add-payment-method monitor mode allows over-limit attempt without notice', true === $woo->validate_add_payment_method( true ) && array() === $GLOBALS['test_state']['notices'] );
+$check( 'add-payment-method monitor mode logs flagged event', ! empty( ADC_Security_Events::$logged ) && 'woo_checkout_flagged' === ADC_Security_Events::$logged[0]['type'] && 'add-payment-method' === ADC_Security_Events::$logged[0]['args']['object'] );
+
+// IPv6 /64 bucket sharing via ADC_Security_Ip::bucket_id().
+$reset( array( 'woo_checkout_rate_limit' => 1 ) );
+$GLOBALS['test_state']['ip'] = '2001:db8:abcd:1234::1';
+$errors1                     = new WP_Error();
+$woo->validate_classic_checkout( array( 'billing_email' => 'v6@example.com' ), $errors1 );
+$GLOBALS['test_state']['ip'] = '2001:db8:abcd:1234::99';
+$errors2                     = new WP_Error();
+$woo->validate_classic_checkout( array( 'billing_email' => 'v6@example.com' ), $errors2 );
+$GLOBALS['test_state']['ip'] = '2001:db8:abcd:5678::1';
+$errors3                     = new WP_Error();
+$woo->validate_classic_checkout( array( 'billing_email' => 'v6@example.com' ), $errors3 );
+$check( 'IPv6 hosts in the same /64 share the checkout rate-limit bucket', array() === $errors1->errors && in_array( 'adc_security_rate_limit', $errors2->get_error_codes(), true ) );
+$check( 'IPv6 hosts in a different /64 have an independent bucket', array() === $errors3->errors );
+
+$reset( array( 'woo_order_ip_limit' => 1, 'woo_order_email_limit' => 0 ) );
+$GLOBALS['test_state']['ip'] = '2001:db8:abcd:1234::10';
+$v6_order                    = new WC_Order();
+$v6_order->email             = 'v6a@example.com';
+$woo->record_order( $v6_order );
+$GLOBALS['test_state']['ip'] = '2001:db8:abcd:1234::20';
+$errors                      = new WP_Error();
+$woo->validate_classic_checkout( array( 'billing_email' => 'v6b@example.com' ), $errors );
+$check( 'IPv6 hosts in the same /64 share the order IP velocity bucket', in_array( 'adc_security_order_limit_ip', $errors->get_error_codes(), true ) );
+$check( 'order IP meta still stores the full client IPv6 address', '2001:db8:abcd:1234::10' === $v6_order->meta['_adc_security_order_ip'] );
+
+$reset( array( 'woo_registration_rate_limit' => 1 ) );
+$GLOBALS['test_state']['ip'] = '2001:db8:abcd:1234::a';
+$woo->validate_woo_registration( new WP_Error(), 'v6u1', 'pass', 'v6u1@example.com' );
+$GLOBALS['test_state']['ip'] = '2001:db8:abcd:1234::b';
+$v6_reg_errors               = $woo->validate_woo_registration( new WP_Error(), 'v6u2', 'pass', 'v6u2@example.com' );
+$check( 'IPv6 hosts in the same /64 share the registration bucket', in_array( 'adc_security_registration_blocked', $v6_reg_errors->get_error_codes(), true ) );
+$GLOBALS['test_state']['ip'] = '203.0.113.10';
 
 $GLOBALS['test_state']['is_admin'] = true;
 $check( 'My Account form option left alone in wp-admin', 'yes' === $woo->hide_myaccount_registration_option( 'yes' ) );

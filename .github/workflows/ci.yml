@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ['7.4', '8.0', '8.1', '8.2', '8.3', '8.4']
+        php: ['7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5']
     steps:
       - uses: actions/checkout@v4
 
@@ -26,17 +26,56 @@ jobs:
       - name: Lint all PHP files
         run: |
           errors=0
-          for file in $(find . -name '*.php' -not -path './vendor/*'); do
+          while IFS= read -r -d '' file; do
             if ! php -l "$file" > /dev/null 2>&1; then
               php -l "$file"
               errors=$((errors + 1))
             fi
-          done
+          done < <(find . -name '*.php' -not -path './vendor/*' -print0)
           if [ "$errors" -gt 0 ]; then
             echo "::error::$errors file(s) failed syntax check"
             exit 1
           fi
           echo "All PHP files passed syntax check."
+
+  tests:
+    name: Unit Tests (PHP ${{ matrix.php }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['7.4', '8.4']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up PHP ${{ matrix.php }}
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: gd
+          tools: none
+
+      - name: Run all PHP tests
+        run: |
+          shopt -s nullglob
+          test_files=(tests/test-*.php)
+          if [ "${#test_files[@]}" -eq 0 ]; then
+            echo "::error::No test files found matching tests/test-*.php"
+            exit 1
+          fi
+          failed=0
+          for test_file in "${test_files[@]}"; do
+            echo "=== Running $test_file ==="
+            if ! php "$test_file"; then
+              echo "::error file=$test_file::Test failed: $test_file"
+              failed=$((failed + 1))
+            fi
+          done
+          if [ "$failed" -gt 0 ]; then
+            echo "::error::$failed test file(s) failed"
+            exit 1
+          fi
+          echo "All ${#test_files[@]} test files passed."
 
   version-check:
     name: Version Consistency
@@ -75,6 +114,7 @@ jobs:
         run: |
           required_files=(
             "adc-security.php"
+            "uninstall.php"
             "CHANGELOG.md"
             "LICENSE"
             "includes/class-adc-security-core.php"
@@ -88,15 +128,22 @@ jobs:
             "includes/class-adc-security-csp-scanner.php"
             "includes/class-adc-security-csp-admin.php"
             "includes/class-adc-security-captcha.php"
+            "includes/class-adc-security-shapes-generator.php"
+            "includes/class-adc-security-shapes-renderer.php"
+            "includes/class-adc-security-shapes-validator.php"
+            "includes/class-adc-security-shapes-captcha.php"
             "includes/class-adc-security-logger.php"
             "includes/class-adc-security-updater.php"
             "includes/class-adc-security-score.php"
+            "includes/class-adc-security-php-status.php"
+            "includes/class-adc-security-help.php"
             "includes/class-adc-security-dashboard.php"
             "includes/class-adc-security-install.php"
             "includes/class-adc-security-events.php"
             "includes/class-adc-security-stats.php"
             "includes/class-adc-security-events-table.php"
             "includes/class-adc-security-totp.php"
+            "includes/class-adc-security-qr.php"
             "includes/class-adc-security-2fa.php"
             "includes/class-adc-security-ip.php"
             "includes/class-adc-security-rate-limit.php"
@@ -123,66 +170,6 @@ jobs:
             exit 1
           fi
           echo "All required plugin files present."
-
-      - name: Test fixed .htaccess policy
-        run: php tests/test-htaccess-rules.php
-
-      - name: Test security key regeneration
-        run: php tests/test-security-keys.php
-
-      - name: Test CSP policy
-        run: php tests/test-csp-policy.php
-
-      - name: Test CSP reports
-        run: php tests/test-csp-reports.php
-
-      - name: Test CSP scanner
-        run: php tests/test-csp-scanner.php
-
-      - name: Test CSP preset migration
-        run: php tests/test-csp-migration.php
-
-      - name: Test security score
-        run: php tests/test-security-score.php
-
-      - name: Test TOTP
-        run: php tests/test-totp.php
-
-      - name: Test 2FA crypto
-        run: php tests/test-2fa-crypto.php
-
-      - name: Test IP helper
-        run: php tests/test-ip-helper.php
-
-      - name: Test rate limiter
-        run: php tests/test-rate-limit.php
-
-      - name: Test firewall matchers
-        run: php tests/test-firewall-matchers.php
-
-      - name: Test firewall registry
-        run: php tests/test-firewall-registry.php
-
-      - name: Test firewall engine
-        run: php tests/test-firewall-engine.php
-
-      - name: Test firewall corpus
-        run: php tests/test-firewall-corpus.php
-
-      - name: Test vulnerability feed matchers
-        run: php tests/test-vulnerability-feed.php
-
-      - name: Test WooCommerce abuse rules
-        run: php tests/test-woo-rules.php
-
-      - name: Test WooCommerce guard and users columns
-        run: php tests/test-woo-guard.php
-
-      - name: Test lost-password captcha
-        run: php tests/test-lostpassword-captcha.php
-
-      - name: Test HIBP matcher
-        run: php tests/test-hibp.php
 
       - name: Check ABSPATH guards
         run: |

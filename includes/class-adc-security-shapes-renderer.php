@@ -64,6 +64,21 @@ class ADC_Security_Shapes_Renderer {
 	}
 
 	/**
+	 * Fills a polygon. The point count is required before PHP 8.0 and deprecated since 8.1.
+	 *
+	 * @param resource|GdImage $im     Image.
+	 * @param int[]            $points Flat list of x, y pairs.
+	 * @param int              $colour Allocated colour.
+	 */
+	private static function filled_polygon( $im, array $points, $colour ) {
+		if ( PHP_VERSION_ID >= 80000 ) {
+			imagefilledpolygon( $im, $points, $colour );
+			return;
+		}
+		imagefilledpolygon( $im, $points, (int) ( count( $points ) / 2 ), $colour );
+	}
+
+	/**
 	 * Renders the board and the tray as one 720 x 1200 px PNG.
 	 *
 	 * @param array         $challenge Output of ADC_Security_Shapes_Generator::generate().
@@ -98,6 +113,9 @@ class ADC_Security_Shapes_Renderer {
 
 		$outline_hex = self::pick( self::OUTLINE_COLORS, $rand );
 		$piece_hex   = self::pick( self::PIECE_COLORS, $rand );
+
+		// Keep the background noise on the board: arcs would otherwise run into the piece tray.
+		imagesetclip( $im, 0, 0, $board_w - 1, $board_h - 1 );
 
 		// 1. Background noise dots on the board.
 		$dots = $rand( 250, 400 );
@@ -189,6 +207,7 @@ class ADC_Security_Shapes_Renderer {
 		}
 
 		// 5. Pieces, each drawn inside its own tray cell at its final angle and full length.
+		imagesetclip( $im, 0, 0, $width - 1, $height - 1 );
 		$piece_col = self::color( $im, $piece_hex );
 		$inset     = ADC_Security_Shapes_Generator::CELL_SIZE / 2 - ADC_Security_Shapes_Generator::CELL_INSET;
 		$thick     = ADC_Security_Shapes_Generator::PIECE_THICK;
@@ -212,7 +231,7 @@ class ADC_Security_Shapes_Renderer {
 			// Body with round caps.
 			$nx = -$uy * $thick / 2;
 			$ny = $ux * $thick / 2;
-			imagefilledpolygon(
+			self::filled_polygon(
 				$im,
 				array(
 					self::px( $a[0] + $nx, $scale ), self::px( $a[1] + $ny, $scale ),
@@ -220,7 +239,6 @@ class ADC_Security_Shapes_Renderer {
 					self::px( $b[0] - $nx, $scale ), self::px( $b[1] - $ny, $scale ),
 					self::px( $a[0] - $nx, $scale ), self::px( $a[1] - $ny, $scale ),
 				),
-				4,
 				$piece_col
 			);
 			imagefilledellipse( $im, self::px( $a[0], $scale ), self::px( $a[1], $scale ), $thick * $scale, $thick * $scale, $piece_col );
@@ -252,7 +270,9 @@ class ADC_Security_Shapes_Renderer {
 		ob_start();
 		imagepng( $im, null, 9 );
 		$png = ob_get_clean();
-		imagedestroy( $im );
+		if ( PHP_VERSION_ID < 80000 ) {
+			imagedestroy( $im ); // Does nothing since PHP 8.0 and is deprecated in 8.5.
+		}
 
 		if ( false === $png || '' === $png ) {
 			return null;
@@ -305,7 +325,7 @@ class ADC_Security_Shapes_Renderer {
 				$from[1] + $uy * $e + self::rand_unit_range( $rand, -0.6, 0.6 ),
 			);
 
-			imagefilledpolygon(
+			self::filled_polygon(
 				$im,
 				array(
 					self::px( $a[0] + $nx, $scale ), self::px( $a[1] + $ny, $scale ),
@@ -313,7 +333,6 @@ class ADC_Security_Shapes_Renderer {
 					self::px( $b[0] - $nx, $scale ), self::px( $b[1] - $ny, $scale ),
 					self::px( $a[0] - $nx, $scale ), self::px( $a[1] - $ny, $scale ),
 				),
-				4,
 				$colour
 			);
 

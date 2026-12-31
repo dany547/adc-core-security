@@ -150,6 +150,19 @@ foreach ( array( $probe, $search ) as $generic_id ) {
 $expect( 'block', array(), 'Anonymous batch request with generic rules on', array_merge( $enforce, array( 'rules' => array_merge( $enforce['rules'], array( $probe => 'on' ) ) ) ) );
 $expect( 'allow', array( 'wp_version' => '6.9.5' ), 'Fixed CVE with generic rules on', array_merge( $enforce, array( 'rules' => array_merge( $enforce['rules'], array( $probe => 'on' ) ) ) ) );
 
+// Comment shortcode escape rule (GHSA-cr2m-2j4r-3v3x): unauth only, off by default, fixed in 7.1.5.
+$shortcode = 'block_comment_shortcode_escape';
+$shortcode_opts = array(
+	'enabled' => 1,
+	'mode'    => 'enforce',
+	'rules'   => array( $shortcode => 'on' ),
+);
+$expect( 'block', array( 'rule_id' => $shortcode, 'wp_version' => '7.1.4' ), 'Anonymous comment escape on 7.1.4', $shortcode_opts );
+$expect( 'block', array( 'rule_id' => $shortcode, 'wp_version' => '7.1.5-RC1' ), 'Anonymous comment escape on 7.1.5-RC1', $shortcode_opts );
+$expect( 'allow', array( 'rule_id' => $shortcode, 'wp_version' => '7.1.5' ), 'Anonymous comment escape on fixed 7.1.5', $shortcode_opts );
+$expect( 'allow', array( 'rule_id' => $shortcode, 'wp_version' => '7.1.4', 'logged_in' => true ), 'Logged-in comment on unauth-only rule', $shortcode_opts );
+$expect( 'allow', array( 'rule_id' => $shortcode, 'wp_version' => '7.1.4' ), 'Comment escape rule off by default', $enforce );
+
 // -------------------------------------------------------------------------
 // Failure handling
 // -------------------------------------------------------------------------

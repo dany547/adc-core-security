@@ -116,20 +116,30 @@ class ADC_Security_Woo_Rules {
 	const MAX_TRACKED_IDENTITIES = 20;
 
 	/**
+	 * Normalise an email address for counter keys and request deduplication.
+	 *
+	 * @param string $email Raw email address.
+	 * @return string Lowercased, trimmed email address.
+	 */
+	public static function normalize_email( $email ) {
+		return strtolower( trim( (string) $email ) );
+	}
+
+	/**
 	 * Extract the domain part of an email address, lowercased.
 	 *
 	 * @param string $email Email address.
 	 * @return string Domain, or '' when the address has no valid shape.
 	 */
 	public static function email_domain( $email ) {
-		$email = trim( (string) $email );
+		$email = self::normalize_email( $email );
 		$at    = strrpos( $email, '@' );
 
 		if ( false === $at ) {
 			return '';
 		}
 
-		$domain = strtolower( trim( substr( $email, $at + 1 ) ) );
+		$domain = trim( substr( $email, $at + 1 ) );
 
 		return rtrim( $domain, '.' );
 	}

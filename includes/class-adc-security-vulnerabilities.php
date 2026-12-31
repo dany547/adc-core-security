@@ -4,11 +4,9 @@
  *
  * Zero-configuration component health scan with two independent signals:
  *
- * 1. Plugin maintenance health (always on): flags installed plugins that have
- *    been closed/removed from the WordPress.org directory, or that haven't
- *    shipped an update in over two years — strong signals of unmaintained code
- *    that's more likely to carry an unpatched vulnerability. Uses only the
- *    WordPress.org plugins API, so nothing leaves the site.
+ * 1. Plugin maintenance health (always on): flags active plugins that are
+ *    closed in the WordPress.org directory or haven't shipped an update in
+ *    over two years. Checks rotate and use only the WordPress.org plugins API.
  * 2. Known-vulnerability cross-reference (opt-in): matches the installed
  *    WordPress core version and every active WordPress.org plugin against the
  *    public WPVulnerability database API (https://www.wpvulnerability.net),
@@ -37,6 +35,7 @@ class ADC_Security_Vulnerabilities {
 	const CRON_HOOK       = 'adc_security_vuln_scan';
 	const RESULT_OPTION   = 'adc_security_vuln_result';
 	const ABANDONED_YEARS = 2;
+	const MAINTENANCE_LOOKUPS_PER_SCAN = 25;
 
 	/**
 	 * Base URL of the free WPVulnerability API.
@@ -87,10 +86,11 @@ class ADC_Security_Vulnerabilities {
 		$active_plugins = get_option( 'active_plugins', array() );
 		$all_plugins    = get_plugins();
 
-		$findings = $this->collect_abandoned_findings( $active_plugins, $all_plugins );
-
-		$previous = get_option( self::RESULT_OPTION, array() );
-		$feed     = $this->refresh_feed( $active_plugins, $all_plugins, is_array( $previous ) ? $previous : array() );
+		$previous    = get_option( self::RESULT_OPTION, array() );
+		$previous    = is_array( $previous ) ? $previous : array();
+		$maintenance = $this->refresh_maintenance( $active_plugins, $all_plugins, $previous );
+		$findings    = array_values( $maintenance['maintenance_findings'] );
+		$feed        = $this->refresh_feed( $active_plugins, $all_plugins, $previous );
 
 		if ( ! empty( $feed['findings'] ) ) {
 			$findings = array_merge( $findings, $feed['findings'] );
@@ -108,12 +108,15 @@ class ADC_Security_Vulnerabilities {
 
 		update_option(
 			self::RESULT_OPTION,
-			array(
-				'scanned_at'      => time(),
-				'findings'        => $findings,
-				'feed_checked_at' => $feed['feed_checked_at'],
-				'feed_offset'     => $feed['feed_offset'],
-				'feed_cache'      => $feed['feed_cache'],
+			array_merge(
+				$maintenance,
+				array(
+					'scanned_at'      => time(),
+					'findings'        => $findings,
+					'feed_checked_at' => $feed['feed_checked_at'],
+					'feed_offset'     => $feed['feed_offset'],
+					'feed_cache'      => $feed['feed_cache'],
+				)
 			),
 			false
 		);
@@ -126,23 +129,44 @@ class ADC_Security_Vulnerabilities {
 	/**
 	 * @param array $active_plugins Active plugin files.
 	 * @param array $all_plugins    Plugin headers from get_plugins().
-	 * @return array Findings.
+	 * @param array $previous       Previous stored result.
+	 * @return array Maintenance findings and next batch offset.
 	 */
-	private function collect_abandoned_findings( array $active_plugins, array $all_plugins ) {
-		$findings = array();
+	private function refresh_maintenance( array $active_plugins, array $all_plugins, array $previous ) {
+		$queue    = array_intersect_key( $all_plugins, array_flip( $active_plugins ) );
+		$findings = array_intersect_key( $previous['maintenance_findings'] ?? array(), $queue );
+		ksort( $queue, SORT_STRING );
+		$files  = array_keys( $queue );
+		$count  = count( $files );
+		$offset = (int) ( $previous['maintenance_offset'] ?? 0 );
+		if ( $offset < 0 || $offset >= $count ) {
+			$offset = 0;
+		}
 
-		foreach ( $active_plugins as $plugin_file ) {
-			if ( ! isset( $all_plugins[ $plugin_file ] ) ) {
-				continue;
-			}
-
-			$finding = $this->check_plugin( $plugin_file, $all_plugins[ $plugin_file ] );
+		$limit = min( self::MAINTENANCE_LOOKUPS_PER_SCAN, $count );
+		for ( $i = 0; $i < $limit; ++$i ) {
+			$plugin_file = $files[ ( $offset + $i ) % $count ];
+			$finding     = $this->check_plugin( $plugin_file, $queue[ $plugin_file ] );
 			if ( $finding ) {
-				$findings[] = $finding;
+				$findings[ $plugin_file ] = $finding;
+			} else {
+				unset( $findings[ $plugin_file ] );
 			}
 		}
 
-		return $findings;
+		return array(
+			'maintenance_findings' => $findings,
+			'maintenance_offset'   => $count ? ( $offset + $limit ) % $count : 0,
+		);
+	}
+
+	/**
+	 * @param string $plugin_file Relative plugin file.
+	 * @return string WordPress.org slug.
+	 */
+	private static function plugin_slug( $plugin_file ) {
+		$slash = strpos( $plugin_file, '/' );
+		return false === $slash ? basename( $plugin_file, '.php' ) : substr( $plugin_file, 0, $slash );
 	}
 
 	/**
@@ -151,7 +175,7 @@ class ADC_Security_Vulnerabilities {
 	 * @return array|null Finding, or null if nothing to report.
 	 */
 	private function check_plugin( $plugin_file, array $plugin_data ) {
-		$slug = strtok( $plugin_file, '/' );
+		$slug = self::plugin_slug( $plugin_file );
 
 		$response = plugins_api(
 			'plugin_information',
@@ -161,8 +185,12 @@ class ADC_Security_Vulnerabilities {
 			)
 		);
 
-		if ( is_wp_error( $response ) || ! isset( $response->last_updated ) ) {
-			return null; // Not on WordPress.org (premium/custom plugin) — nothing we can check for free.
+		if ( is_wp_error( $response ) ) {
+			return $this->check_closed_plugin( $slug, $plugin_data['Name'] ?? $slug, $response );
+		}
+
+		if ( ! isset( $response->last_updated ) ) {
+			return null;
 		}
 
 		$last_updated = strtotime( $response->last_updated );
@@ -185,6 +213,62 @@ class ADC_Security_Vulnerabilities {
 				human_time_diff( $last_updated )
 			),
 		);
+	}
+
+	/**
+	 * Check for a directory closure after plugins_api() fails.
+	 *
+	 * @param string   $slug     WordPress.org slug.
+	 * @param string   $name     Plugin display name.
+	 * @param WP_Error $response Plugin information error.
+	 * @return array|null Closure finding, if confirmed.
+	 */
+	private function check_closed_plugin( $slug, $name, $response ) {
+		$message = $response->get_error_message();
+		if ( in_array( $message, array( 'Plugin not found.', 'Plugin not found' ), true ) ) {
+			return null; // Premium/custom plugin, not a confirmed closure.
+		}
+
+		$data   = (array) $response->get_error_data();
+		$closed = 'closed' === $message || 'closed' === ( $data['error'] ?? null );
+		$date   = $closed && is_string( $data['closed_date'] ?? null ) ? $data['closed_date'] : '';
+
+		if ( '' === $date ) {
+			// Core retains the "closed" error message but discards the closed_date field.
+			$key     = 'adc_vuln_' . md5( 'wordpress.org/plugin/' . $slug );
+			$details = get_transient( $key );
+			if ( ! is_array( $details ) ) {
+				$raw = wp_remote_get( 'https://api.wordpress.org/plugins/info/1.2/?action=plugin_information&slug=' . rawurlencode( $slug ), array( 'timeout' => 5 ) );
+				$details = array();
+				if ( ! is_wp_error( $raw ) && in_array( (int) wp_remote_retrieve_response_code( $raw ), array( 200, 404, 410 ), true ) ) {
+					$payload = json_decode( wp_remote_retrieve_body( $raw ), true );
+					if ( 'closed' === ( $payload['error'] ?? null ) ) {
+						$details = array( 'closed_date' => is_string( $payload['closed_date'] ?? null ) ? $payload['closed_date'] : '' );
+					}
+				}
+				set_transient( $key, $details, self::FEED_CACHE_TTL );
+			}
+			$closed = $closed || isset( $details['closed_date'] );
+			$date   = $details['closed_date'] ?? '';
+		}
+
+		if ( ! $closed ) {
+			return null;
+		}
+
+		$finding = array(
+			'component' => $name,
+			'plugin'    => $name,
+			'issue'     => 'closed',
+			'detail'    => __( 'Closed on WordPress.org.', 'adc-security' ),
+		);
+		if ( '' !== $date ) {
+			$finding['closed_date'] = $date;
+			/* translators: %s: date the plugin was closed. */
+			$finding['detail'] = sprintf( __( 'Closed on WordPress.org on %s.', 'adc-security' ), $date );
+		}
+
+		return $finding;
 	}
 
 	// -------------------------------------------------------------------------
@@ -233,7 +317,7 @@ class ADC_Security_Vulnerabilities {
 				continue;
 			}
 
-			$slug = strtok( (string) $plugin_file, '/' );
+			$slug = self::plugin_slug( $plugin_file );
 			if ( ! $slug || 'adc-security' === $slug ) {
 				continue;
 			}

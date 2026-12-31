@@ -65,35 +65,76 @@ class ADC_Security_Rate_Limit {
 	}
 
 	/**
-	 * Guard wp-login.php POST requests and xmlrpc.php requests.
+	 * Guard login POST requests (wp-login.php, custom login slug, WooCommerce login)
+	 * and xmlrpc.php requests.
 	 */
 	public function guard_login_and_xmlrpc() {
 		if ( ! $this->is_enabled() ) {
 			return;
 		}
 
-		$request_uri = isset( $_SERVER['REQUEST_URI'] ) ? wp_unslash( $_SERVER['REQUEST_URI'] ) : '';
-		$method      = isset( $_SERVER['REQUEST_METHOD'] ) ? strtoupper( $_SERVER['REQUEST_METHOD'] ) : 'GET';
+		$method = isset( $_SERVER['REQUEST_METHOD'] ) ? strtoupper( (string) $_SERVER['REQUEST_METHOD'] ) : 'GET';
 
-		if ( 'POST' === $method && false !== strpos( $request_uri, 'wp-login.php' ) ) {
+		$is_wp_login  = class_exists( 'ADC_Security_Login' )
+			&& method_exists( 'ADC_Security_Login', 'is_login_request' )
+			&& ADC_Security_Login::is_login_request();
+		$is_woo_login = isset( $_POST['username'], $_POST['password'], $_POST['login'] ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
+
+		if ( 'POST' === $method && ( $is_wp_login || $is_woo_login ) ) {
 			$this->enforce( 'login' );
 			return;
 		}
 
-		if ( false !== strpos( $request_uri, 'xmlrpc.php' ) ) {
+		if ( $this->is_xmlrpc_request() ) {
 			$this->enforce( 'xmlrpc' );
 		}
 	}
 
 	/**
-	 * Guard ?author=N enumeration requests on the frontend.
+	 * Whether the current request targets xmlrpc.php (constant or script basename).
+	 *
+	 * @return bool
 	 */
-	public function guard_author_scan() {
-		if ( ! $this->is_enabled() || is_admin() ) {
+	private function is_xmlrpc_request() {
+		if ( defined( 'XMLRPC_REQUEST' ) && XMLRPC_REQUEST ) {
+			return true;
+		}
+
+		if ( ! empty( $GLOBALS['pagenow'] ) && 'xmlrpc.php' === strtolower( (string) $GLOBALS['pagenow'] ) ) {
+			return true;
+		}
+
+		if ( ! empty( $_SERVER['SCRIPT_NAME'] ) && 'xmlrpc.php' === strtolower( basename( (string) $_SERVER['SCRIPT_NAME'] ) ) ) {
+			return true;
+		}
+
+		if ( ! empty( $_SERVER['REQUEST_URI'] ) ) {
+			$raw_path = explode( '?', (string) wp_unslash( $_SERVER['REQUEST_URI'] ), 2 )[0];
+			$decoded  = rawurldecode( $raw_path );
+			if ( 1 === preg_match( '#(?:^|/)xmlrpc\.php$#i', $decoded ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Guard ?author=N enumeration requests on the frontend (GET, POST, or query var).
+	 *
+	 * @param WP|null $wp Current WordPress environment instance.
+	 */
+	public function guard_author_scan( $wp = null ) {
+		// REST has its own buckets, and "author" is a normal field on its comment route.
+		if ( ! $this->is_enabled() || is_admin() || ( is_object( $wp ) && ! empty( $wp->query_vars['rest_route'] ) ) ) {
 			return;
 		}
 
-		if ( isset( $_GET['author'] ) && '' !== $_GET['author'] ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		$has_get       = isset( $_GET['author'] ) && '' !== $_GET['author']; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		$has_post      = isset( $_POST['author'] ) && '' !== $_POST['author']; // phpcs:ignore WordPress.Security.NonceVerification.Missing
+		$has_query_var = is_object( $wp ) && isset( $wp->query_vars['author'] ) && '' !== $wp->query_vars['author'];
+
+		if ( $has_get || $has_post || $has_query_var ) {
 			$this->enforce( 'author_scan' );
 		}
 	}
@@ -111,40 +152,62 @@ class ADC_Security_Rate_Limit {
 			return $result;
 		}
 
-		$method = $request->get_method();
-		$route  = $request->get_route();
+		$method = strtoupper( (string) $request->get_method() );
+		$route  = (string) $request->get_route();
 
 		// CSP violation reports come from browsers and have their own per-IP bucket.
-		if ( '/adc-security/v1/csp-report' === $route ) {
+		if ( '/adc-security/v1/csp-report' === strtolower( $route ) ) {
 			return $result;
 		}
 
-		$sensitive_read = 'GET' === $method && ( 0 === strpos( $route, '/wp/v2/users' ) );
+		$sensitive_read = in_array( $method, array( 'GET', 'HEAD' ), true )
+			&& ( 0 === stripos( $route, '/wp/v2/users' ) );
 		$write          = in_array( $method, array( 'POST', 'PUT', 'PATCH', 'DELETE' ), true );
 
+		$scope = '';
 		if ( $sensitive_read ) {
-			$this->enforce( 'rest_read' );
+			$scope = 'rest_read';
 		} elseif ( $write ) {
-			$this->enforce( 'rest_write' );
+			$scope = 'rest_write';
 		}
 
-		return $result;
+		if ( '' === $scope ) {
+			return $result;
+		}
+
+		$retry_after = $this->check_limit( $scope );
+		if ( 0 === $retry_after ) {
+			return $result;
+		}
+
+		if ( is_object( $server ) && method_exists( $server, 'send_header' ) ) {
+			$server->send_header( 'Retry-After', (string) $retry_after );
+		} elseif ( ! headers_sent() ) {
+			header( 'Retry-After: ' . $retry_after );
+		}
+
+		return new WP_Error(
+			'adc_security_rate_limited',
+			__( 'Too many requests. Please slow down and try again shortly.', 'adc-security' ),
+			array( 'status' => 429 )
+		);
 	}
 
 	/**
-	 * Consume a token from the given bucket for the current IP, or fail the
-	 * request with 429 if none are available. Allowlisted IPs always pass.
+	 * Try to consume a token for the current IP. Returns 0 when allowed, or
+	 * the Retry-After duration in seconds when rate limited.
 	 *
 	 * @param string $scope One of the keys in self::$buckets.
+	 * @return int 0 when allowed, positive seconds when rate limited.
 	 */
-	private function enforce( $scope ) {
+	private function check_limit( $scope ) {
 		$ip = ADC_Security_Ip::get_client_ip();
 		if ( '' === $ip || ADC_Security_Ip::is_allowlisted( $ip ) ) {
-			return;
+			return 0;
 		}
 
 		if ( $this->consume( $scope, $ip ) ) {
-			return;
+			return 0;
 		}
 
 		if ( class_exists( 'ADC_Security_Events' ) ) {
@@ -158,9 +221,26 @@ class ADC_Security_Rate_Limit {
 			);
 		}
 
+		return (int) self::$buckets[ $scope ]['refill_secs'];
+	}
+
+	/**
+	 * Consume a token from the given bucket for the current IP, or fail the
+	 * request with 429 if none are available. Allowlisted IPs always pass.
+	 *
+	 * @param string $scope One of the keys in self::$buckets.
+	 */
+	private function enforce( $scope ) {
+		$retry_after = $this->check_limit( $scope );
+		if ( 0 === $retry_after ) {
+			return;
+		}
+
 		status_header( 429 );
 		nocache_headers();
-		header( 'Retry-After: ' . (int) self::$buckets[ $scope ]['refill_secs'] );
+		if ( ! headers_sent() ) {
+			header( 'Retry-After: ' . $retry_after );
+		}
 		wp_die( esc_html__( 'Too many requests. Please slow down and try again shortly.', 'adc-security' ), 429, array( 'response' => 429 ) );
 	}
 
@@ -191,7 +271,13 @@ class ADC_Security_Rate_Limit {
 	public static function consume_token( $name, $ip, $capacity, $refill_secs ) {
 		$capacity    = max( 1, (int) $capacity );
 		$refill_secs = max( 1, (int) $refill_secs );
-		$key         = 'adc_rl_' . $name . '_' . md5( $ip );
+		$bucket_id   = ( class_exists( 'ADC_Security_Ip' ) && method_exists( 'ADC_Security_Ip', 'bucket_id' ) )
+			? ADC_Security_Ip::bucket_id( $ip )
+			: $ip;
+		if ( '' === $bucket_id ) {
+			$bucket_id = $ip;
+		}
+		$key         = 'adc_rl_' . $name . '_' . md5( $bucket_id );
 		$step        = self::step( get_transient( $key ), microtime( true ), $capacity, $refill_secs );
 
 		set_transient( $key, $step['bucket'], $capacity * $refill_secs );

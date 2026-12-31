@@ -40,7 +40,10 @@ function get_option( $key, $default = false ) {
 }
 
 function update_option( $key, $value ) {
-	global $test_options;
+	global $test_options, $backup_written_after_rotation;
+	if ( isset( $value['lines']['AUTH_KEY'] ) ) {
+		$backup_written_after_rotation = false === strpos( file_get_contents( ABSPATH . 'wp-config.php' ), $value['lines']['AUTH_KEY'] );
+	}
 	$test_options[ $key ] = $value;
 	return true;
 }
@@ -51,21 +54,58 @@ function delete_option( $key ) {
 	return true;
 }
 
-$mock_salt_response = null;
-function wp_remote_get( $url, $args = array() ) {
-	global $mock_salt_response;
-	return $mock_salt_response;
+function wp_generate_password( $length, $special, $extra ) {
+	global $generated_value;
+	static $counter = 0;
+	if ( 64 !== $length || true !== $special || true !== $extra ) {
+		throw new RuntimeException( 'Incorrect salt generator arguments.' );
+	}
+	return $generated_value ?? str_pad( (string) ++$counter, 64, '!@#$^*();' );
 }
 
-function wp_remote_retrieve_response_code( $response ) {
-	return isset( $response['response']['code'] ) ? $response['response']['code'] : 0;
+function __( $message, $domain = '' ) {
+	return $message;
 }
 
-function wp_remote_retrieve_body( $response ) {
-	return isset( $response['body'] ) ? $response['body'] : '';
+function apply_filters( $name, $value, ...$args ) {
+	return $value;
 }
+
+function wp_salt( $scheme ) {
+	global $active_salts;
+	$prefix = strtoupper( $scheme );
+	return $active_salts[ $prefix . '_KEY' ] . $active_salts[ $prefix . '_SALT' ];
+}
+
+function update_metadata_by_mid( $type, $id, $value ) {
+	global $wpdb;
+	$wpdb->rows[ $id ]->meta_value = $value;
+	++$wpdb->writes;
+	return true;
+}
+
+$wpdb = new class {
+	public $usermeta = 'wp_usermeta';
+	public $last_error = '';
+	public $rows = array();
+	public $writes = 0;
+	public $before_read;
+	public function prepare( $query, ...$keys ) {
+		if ( array( 'adc_security_totp_secret', 'adc_security_totp_pending_secret' ) !== $keys ) {
+			throw new RuntimeException( 'Rotation did not query both 2FA secret types.' );
+		}
+		return $query;
+	}
+	public function get_results( $query ) {
+		if ( $this->before_read ) {
+			( $this->before_read )();
+		}
+		return $this->rows;
+	}
+};
 
 require_once dirname( __DIR__ ) . '/includes/class-adc-security-keys.php';
+require_once dirname( __DIR__ ) . '/includes/class-adc-security-2fa.php';
 
 $fail = static function ( $message ) {
 	fwrite( STDERR, $message . PHP_EOL );
@@ -76,14 +116,6 @@ $key_names = ADC_Security_Keys::get_key_names();
 if ( 8 !== count( $key_names ) ) {
 	$fail( 'Expected exactly eight key names.' );
 }
-
-$build_salt_body = static function ( $suffix ) use ( $key_names ) {
-	$lines = array();
-	foreach ( $key_names as $name ) {
-		$lines[] = "define('" . $name . "',         'value-" . $suffix . "-" . $name . "');";
-	}
-	return implode( "\n", $lines ) . "\n";
-};
 
 $build_config = static function ( $suffix ) use ( $key_names ) {
 	$lines = array( '<?php', "define( 'DB_NAME', 'wp' );", "define( 'DB_PASSWORD', 'fixture-db-secret' );" );
@@ -105,12 +137,26 @@ if ( is_wp_error( $resolved ) || realpath( $config_path ) !== $resolved ) {
 	$fail( 'wp-config.php path was not resolved correctly.' );
 }
 
-// Successful regeneration replaces every key definition in place.
-$mock_salt_response = array(
-	'response' => array( 'code' => 200 ),
-	'body'     => $build_salt_body( 'new' ),
+// Successful regeneration replaces every key definition in place and retains 2FA.
+foreach ( $key_names as $name ) {
+	$active_salts[ $name ] = 'old-orig-' . $name;
+}
+$original_salts = $active_salts;
+$secret = 'JBSWY3DPEHPK3PXP';
+$pending_secret = 'GEZDGNBVGY3TQOJQ';
+$original_ciphertext = ADC_Security_2fa::encrypt( $secret );
+$legacy_key = hash( 'sha256', wp_salt( 'auth' ) . '|' . wp_salt( 'secure_auth' ) . '|adc-security-totp', true );
+$iv = str_repeat( "\x11", 16 );
+$wpdb->rows = array(
+	1 => (object) array( 'umeta_id' => 1, 'meta_value' => $original_ciphertext ),
+	2 => (object) array( 'umeta_id' => 2, 'meta_value' => 'openssl:' . base64_encode( $iv . openssl_encrypt( $pending_secret, 'aes-256-cbc', $legacy_key, OPENSSL_RAW_DATA, $iv ) ) ),
+	3 => (object) array( 'umeta_id' => 3, 'meta_value' => 'invalid fixture' ),
 );
-
+chmod( $config_path, 0640 );
+$check_opcache = function_exists( 'opcache_is_script_cached' ) && 1 === (int) ini_get( 'opcache.enable_cli' ) && 0 === (int) ini_get( 'opcache.file_update_protection' );
+if ( $check_opcache && ( ! opcache_compile_file( $config_path ) || ! opcache_is_script_cached( $config_path ) ) ) {
+	$fail( 'The fixture could not be cached for the OPcache regression test.' );
+}
 $result = $manager->regenerate();
 if ( is_wp_error( $result ) ) {
 	$fail( 'Regeneration failed unexpectedly: ' . $result->get_error_message() );
@@ -118,19 +164,33 @@ if ( is_wp_error( $result ) ) {
 
 $updated = file_get_contents( $config_path );
 foreach ( $key_names as $name ) {
-	if ( false === strpos( $updated, 'value-new-' . $name ) ) {
-		$fail( 'Regenerated wp-config.php is missing the new value for ' . $name );
+	if ( ! preg_match( "/^define\\( '$name', '([^']{64})' \\);$/m", $updated, $match ) || strpbrk( $match[1], "'\"\\" ) ) {
+		$fail( 'Regeneration did not produce a safe 64-character literal for ' . $name );
 	}
-	if ( false !== strpos( $updated, 'old-orig-' . $name ) ) {
-		$fail( 'Regenerated wp-config.php still contains the old value for ' . $name );
-	}
+	$active_salts[ $name ] = $match[1];
+}
+if ( 8 !== count( array_unique( $active_salts ) ) || ! $backup_written_after_rotation || 0640 !== ( fileperms( $config_path ) & 0777 ) ) {
+	$fail( 'Rotation must generate eight distinct values, preserve permissions and back up only after writing.' );
+}
+if ( $secret !== ADC_Security_2fa::decrypt( $wpdb->rows[1]->meta_value ) || $pending_secret !== ADC_Security_2fa::decrypt( $wpdb->rows[2]->meta_value ) || 'invalid fixture' !== $wpdb->rows[3]->meta_value || 2 !== $wpdb->writes ) {
+	$fail( 'Rotation did not preserve readable active and legacy pending secrets while leaving invalid data alone.' );
 }
 if ( false === strpos( $updated, "define( 'DB_NAME', 'wp' );" ) ) {
 	$fail( 'Regeneration altered unrelated wp-config.php content.' );
 }
 
+if ( $check_opcache && opcache_is_script_cached( $config_path ) ) {
+	$fail( 'Regeneration did not invalidate the cached wp-config.php.' );
+}
+
 // Restore reverts to the exact pre-regeneration contents.
+if ( $check_opcache && ( ! opcache_compile_file( $config_path ) || ! opcache_is_script_cached( $config_path ) ) ) {
+	$fail( 'The rotated fixture could not be cached for the restore test.' );
+}
 $restore_result = $manager->restore();
+if ( $check_opcache && opcache_is_script_cached( $config_path ) ) {
+	$fail( 'Restore did not invalidate the cached wp-config.php.' );
+}
 if ( is_wp_error( $restore_result ) ) {
 	$fail( 'Restore failed unexpectedly: ' . $restore_result->get_error_message() );
 }
@@ -138,48 +198,79 @@ if ( $build_config( 'orig' ) !== file_get_contents( $config_path ) ) {
 	$fail( 'Restore did not return wp-config.php to its original contents.' );
 }
 
+$active_salts = $original_salts;
+if ( $secret !== ADC_Security_2fa::decrypt( $wpdb->rows[1]->meta_value ) || $pending_secret !== ADC_Security_2fa::decrypt( $wpdb->rows[2]->meta_value ) || 4 !== $wpdb->writes ) {
+	$fail( 'Restore did not re-encrypt both 2FA secrets under the restored keys.' );
+}
+
+// Invalid backup values cannot be restored while any TOTP secret exists.
+$original_config = file_get_contents( $config_path );
+foreach ( array( "'put your unique phrase here'", "''", "'0'", "'old-orig-NONCE_SALT'", "getenv( 'ADC_TEST_SALT' )" ) as $bad_value ) {
+	$lines = array();
+	foreach ( $key_names as $name ) {
+		$lines[ $name ] = "define('$name', 'old-orig-$name');";
+	}
+	$lines['AUTH_KEY'] = "define('AUTH_KEY', $bad_value);";
+	$test_options[ ADC_Security_Keys::BACKUP_OPTION ] = array( 'path' => realpath( $config_path ), 'lines' => $lines );
+	$unsafe = $manager->restore();
+	if ( ! is_wp_error( $unsafe ) || 'adc_keys_2fa_invalid_salts' !== $unsafe->get_error_code() || $original_config !== file_get_contents( $config_path ) || 4 !== $wpdb->writes ) {
+		$fail( 'An ambiguous restore must leave config and 2FA metadata unchanged.' );
+	}
+}
+$wpdb->rows = array();
+if ( true !== $manager->restore() ) {
+	$fail( 'Restore without any 2FA secrets should still allow an original non-literal definition.' );
+}
+file_put_contents( $config_path, $original_config );
+
 $no_backup_result = $manager->restore();
 if ( ! is_wp_error( $no_backup_result ) || 'adc_keys_no_backup' !== $no_backup_result->get_error_code() ) {
 	$fail( 'Restoring without a backup was not rejected.' );
 }
 
-// An incomplete API response is rejected without touching the file.
-$mock_salt_response = array(
-	'response' => array( 'code' => 200 ),
-	'body'     => "define('AUTH_KEY', 'only-one-key');\n",
-);
+// Filtered random_password output cannot inject PHP or repeat a salt.
 $before = file_get_contents( $config_path );
-$incomplete_result = $manager->regenerate();
-if ( ! is_wp_error( $incomplete_result ) || 'adc_keys_incomplete_response' !== $incomplete_result->get_error_code() ) {
-	$fail( 'An incomplete secret-key response was not rejected.' );
+foreach ( array( str_repeat( 'x', 63 ) . "'", str_repeat( 'x', 63 ) . '\\', str_repeat( 'x', 64 ) ) as $generated_value ) {
+	$invalid = $manager->regenerate();
+	if ( ! is_wp_error( $invalid ) || 'adc_keys_generation_failed' !== $invalid->get_error_code() || $before !== file_get_contents( $config_path ) ) {
+		$fail( 'Unsafe or repeated generated keys were not rejected without a write.' );
+	}
 }
-if ( $before !== file_get_contents( $config_path ) ) {
-	$fail( 'wp-config.php was modified despite an incomplete secret-key response.' );
+unset( $generated_value );
+
+// Simulate failure at rename after migration has been prepared, by putting
+// a directory at the destination between the initial read and the write.
+$wpdb->rows[1] = (object) array( 'umeta_id' => 1, 'meta_value' => ADC_Security_2fa::encrypt( $secret ) );
+$wpdb->before_read = static function () use ( $config_path ) {
+	rename( $config_path, $config_path . '.saved' );
+	mkdir( $config_path, 0700 );
+};
+$temporary_php_seen = false;
+set_error_handler( static function ( $level, $message ) use ( &$temporary_php_seen ) {
+	if ( 0 !== strpos( $message, 'rename(' ) ) {
+		return false;
+	}
+	$temporary_php_seen = 1 === count( glob( ABSPATH . '.adc-security-keys-*.php' ) );
+	return true;
+}, E_WARNING );
+$write_failed = $manager->regenerate();
+restore_error_handler();
+rmdir( $config_path );
+rename( $config_path . '.saved', $config_path );
+$wpdb->before_read = null;
+$wpdb->rows = array();
+if ( ! is_wp_error( $write_failed ) || 'adc_keys_rename_failed' !== $write_failed->get_error_code() || ! $temporary_php_seen || 4 !== $wpdb->writes || get_option( ADC_Security_Keys::BACKUP_OPTION ) || glob( ABSPATH . '.adc-security-keys-*' ) ) {
+	$fail( 'A failed rename must not update metadata, write a backup or leave the temporary file behind.' );
 }
 
 // A config file missing one of the expected definitions is rejected without a partial write.
 file_put_contents( $config_path, "<?php\ndefine('AUTH_KEY', 'old');\n" );
-$mock_salt_response = array(
-	'response' => array( 'code' => 200 ),
-	'body'     => $build_salt_body( 'partial' ),
-);
 $missing_definition_result = $manager->regenerate();
 if ( ! is_wp_error( $missing_definition_result ) || 'adc_keys_definition_not_found' !== $missing_definition_result->get_error_code() ) {
 	$fail( 'A wp-config.php missing key definitions was not rejected.' );
 }
 if ( "<?php\ndefine('AUTH_KEY', 'old');\n" !== file_get_contents( $config_path ) ) {
 	$fail( 'wp-config.php was partially modified despite missing definitions.' );
-}
-
-// A non-200 API response is rejected without touching the file.
-file_put_contents( $config_path, $build_config( 'orig2' ) );
-$mock_salt_response = array(
-	'response' => array( 'code' => 500 ),
-	'body'     => '',
-);
-$fetch_failed_result = $manager->regenerate();
-if ( ! is_wp_error( $fetch_failed_result ) || 'adc_keys_fetch_failed' !== $fetch_failed_result->get_error_code() ) {
-	$fail( 'A failed secret-key request was not rejected.' );
 }
 
 // A commented-out define() earlier in the file must never be the line that
@@ -189,10 +280,6 @@ foreach ( $key_names as $name ) {
 	$commented_config .= "define('" . $name . "', 'live-" . $name . "');\n";
 }
 file_put_contents( $config_path, $commented_config );
-$mock_salt_response = array(
-	'response' => array( 'code' => 200 ),
-	'body'     => $build_salt_body( 'rotated' ),
-);
 $comment_result = $manager->regenerate();
 if ( is_wp_error( $comment_result ) ) {
 	$fail( 'Regeneration failed unexpectedly with a commented-out definition present: ' . $comment_result->get_error_message() );
@@ -201,11 +288,11 @@ $after_comment = file_get_contents( $config_path );
 if ( false === strpos( $after_comment, "// define('AUTH_KEY', 'stale-commented-value');" ) ) {
 	$fail( 'The commented-out define() line was modified; it must be left untouched.' );
 }
-$live_auth_key_lines = preg_grep( "/^define\('AUTH_KEY',/", explode( "\n", $after_comment ) );
+$live_auth_key_lines = preg_grep( "/^define\\( 'AUTH_KEY',/", explode( "\n", $after_comment ) );
 if ( 1 !== count( $live_auth_key_lines ) ) {
 	$fail( 'Regeneration produced more than one live AUTH_KEY definition.' );
 }
-if ( false === strpos( $after_comment, 'value-rotated-AUTH_KEY' ) ) {
+if ( false !== strpos( $after_comment, 'live-AUTH_KEY' ) ) {
 	$fail( 'The live AUTH_KEY definition was not updated.' );
 }
 
@@ -214,17 +301,9 @@ if ( false === strpos( $after_comment, 'value-rotated-AUTH_KEY' ) ) {
 delete_option( ADC_Security_Keys::BACKUP_OPTION );
 $original_config = $build_config( 'first' );
 file_put_contents( $config_path, $original_config );
-$mock_salt_response = array(
-	'response' => array( 'code' => 200 ),
-	'body'     => $build_salt_body( 'first-rotation' ),
-);
 if ( is_wp_error( $manager->regenerate() ) ) {
 	$fail( 'First of two consecutive regenerations failed unexpectedly.' );
 }
-$mock_salt_response = array(
-	'response' => array( 'code' => 200 ),
-	'body'     => $build_salt_body( 'second-rotation' ),
-);
 if ( is_wp_error( $manager->regenerate() ) ) {
 	$fail( 'Second of two consecutive regenerations failed unexpectedly.' );
 }
@@ -239,10 +318,6 @@ if ( $original_config !== file_get_contents( $config_path ) ) {
 // so database credentials from wp-config.php never reach the options table.
 delete_option( ADC_Security_Keys::BACKUP_OPTION );
 file_put_contents( $config_path, $build_config( 'lines-only' ) );
-$mock_salt_response = array(
-	'response' => array( 'code' => 200 ),
-	'body'     => $build_salt_body( 'lines-only-rotated' ),
-);
 if ( is_wp_error( $manager->regenerate() ) ) {
 	$fail( 'Regeneration failed unexpectedly while checking the backup format.' );
 }
@@ -269,10 +344,6 @@ foreach ( $key_names as $name ) {
 // keeping an unrelated edit made to wp-config.php in the meantime.
 delete_option( ADC_Security_Keys::BACKUP_OPTION );
 file_put_contents( $config_path, $build_config( 'edit' ) );
-$mock_salt_response = array(
-	'response' => array( 'code' => 200 ),
-	'body'     => $build_salt_body( 'edit-rotated' ),
-);
 if ( is_wp_error( $manager->regenerate() ) ) {
 	$fail( 'Regeneration failed unexpectedly before the unrelated-edit restore test.' );
 }

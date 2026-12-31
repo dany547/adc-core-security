@@ -7,6 +7,7 @@
 define( 'ABSPATH', dirname( __DIR__ ) . '/' );
 define( 'ADC_SECURITY_URL', 'https://example.test/plugins/adc-security/' );
 define( 'ADC_SECURITY_VERSION', '0.0.0-test' );
+define( 'MINUTE_IN_SECONDS', 60 );
 
 require_once __DIR__ . '/shapes-test-helpers.php';
 
@@ -42,8 +43,15 @@ function set_transient( $key, $value, $ttl = 0 ) {
 	return true;
 }
 function delete_transient( $key ) {
+	$existed = isset( $GLOBALS['test_state']['transients'][ $key ] );
 	unset( $GLOBALS['test_state']['transients'][ $key ] );
-	return true;
+	return $existed && empty( $GLOBALS['test_state']['lost_delete_race'] );
+}
+function get_option( $name, $default = false ) {
+	return $default;
+}
+function wp_verify_nonce( $nonce, $action ) {
+	return 'woocommerce-login' === $action && 'wc-form-nonce' === $nonce;
 }
 function wp_unslash( $value ) {
 	return is_string( $value ) ? stripslashes( $value ) : $value;
@@ -51,11 +59,37 @@ function wp_unslash( $value ) {
 function sanitize_text_field( $value ) {
 	return trim( (string) $value );
 }
+function esc_attr( $value ) {
+	return htmlspecialchars( $value, ENT_QUOTES );
+}
+function admin_url( $path ) {
+	return 'https://example.test/wp-admin/' . $path;
+}
+function wp_create_nonce( $action ) {
+	return 'test-challenge-nonce';
+}
+function wp_script_is( $handle, $status ) {
+	return isset( $GLOBALS['test_state']['scripts'][ $handle ][ $status ] );
+}
+function wp_register_script( $handle ) {
+	$GLOBALS['test_state']['scripts'][ $handle ]['registered'] = true;
+}
+function wp_register_style() {}
+function wp_localize_script() {}
+function wp_enqueue_style( $handle ) {
+	$GLOBALS['test_state']['styles'][ $handle ] = true;
+}
+function wp_enqueue_script( $handle ) {
+	$GLOBALS['test_state']['scripts'][ $handle ]['enqueued'] = true;
+}
 function sanitize_key( $value ) {
 	return preg_replace( '/[^a-z0-9_\-]/', '', strtolower( (string) $value ) );
 }
 function wp_rand( $min = 0, $max = 0 ) {
 	return mt_rand( $min, $max );
+}
+function wp_salt( $scheme ) {
+	return 'test-only-salt';
 }
 function wp_generate_password( $length = 12, $special = true, $extra = false ) {
 	$chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
@@ -98,6 +132,9 @@ class ADC_Security_Ip {
 	public static function is_allowlisted( $ip ) {
 		return in_array( $ip, $GLOBALS['test_state']['allowlist'], true );
 	}
+	public static function bucket_id( $ip ) {
+		return 0 === strpos( $ip, '2001:db8:1::' ) ? '2001:db8:1::/64' : $ip;
+	}
 }
 
 class ADC_Security_Events {
@@ -107,19 +144,7 @@ class ADC_Security_Events {
 	}
 }
 
-/**
- * Stand-in for the math captcha helper. The fallback is not under test here.
- */
-class ADC_Security_Captcha {
-	public function create_math_challenge() {
-		return array( 'token' => 'x', 'question' => '1 + 1' );
-	}
-	public function check_math_answer( $token, $answer ) {
-		return false;
-	}
-	public function render_math_captcha() {}
-}
-
+require_once ABSPATH . 'includes/class-adc-security-captcha.php';
 require_once ABSPATH . 'includes/class-adc-security-rate-limit.php';
 require_once ABSPATH . 'includes/class-adc-security-shapes-generator.php';
 require_once ABSPATH . 'includes/class-adc-security-shapes-renderer.php';
@@ -147,7 +172,14 @@ function cap_reset() {
 	$GLOBALS['test_state']['events']     = array();
 	$GLOBALS['test_state']['allowlist']  = array();
 	$GLOBALS['test_state']['ip']         = '203.0.113.10';
-	$_POST                               = array();
+	$GLOBALS['test_state']['lost_delete_race'] = false;
+	$_REQUEST                            = array();
+	$_POST                               = array(
+		'login'                   => 'Log in',
+		'username'                => 'shopper',
+		'password'                => 'test-password',
+		'woocommerce-login-nonce' => 'wc-form-nonce',
+	);
 }
 
 /**
@@ -173,10 +205,26 @@ $gd = ADC_Security_Shapes_Renderer::is_supported();
 cap_reset();
 cap_glue()->register();
 $hooks = array_keys( $GLOBALS['test_state']['hooks'] );
-foreach ( array( 'login_form', 'lostpassword_form', 'woocommerce_lostpassword_form', 'authenticate', 'lostpassword_post', 'wp_ajax_adc_shapes_challenge', 'wp_ajax_nopriv_adc_shapes_challenge', 'login_enqueue_scripts' ) as $hook ) {
+foreach ( array( 'login_form', 'woocommerce_login_form', 'lostpassword_form', 'woocommerce_lostpassword_form', 'authenticate', 'lostpassword_post', 'wp_ajax_adc_shapes_challenge', 'wp_ajax_nopriv_adc_shapes_challenge', 'login_enqueue_scripts' ) as $hook ) {
 	if ( ! in_array( $hook, $hooks, true ) ) {
 		cap_fail( "hook $hook", 'not registered' );
 	}
+}
+
+$render = static function ( $hook ) {
+	ob_start();
+	foreach ( $GLOBALS['test_state']['hooks'][ $hook ] ?? array() as $callback ) {
+		$callback();
+	}
+	return ob_get_clean();
+};
+$render( 'wp_enqueue_scripts' );
+if ( wp_script_is( 'adc-shapes-captcha', 'enqueued' ) ) {
+	cap_fail( 'frontend without a rendered form does not load shapes assets' );
+}
+$html = $render( 'woocommerce_login_form' );
+if ( false === strpos( $html, 'data-adc-shapes data-ctx="login"' ) || ! wp_script_is( 'adc-shapes-captcha', 'enqueued' ) || empty( $GLOBALS['test_state']['styles']['adc-shapes-captcha'] ) ) {
+	cap_fail( 'Woo login renders shapes and loads the script and styles' );
 }
 
 // -----------------------------------------------------------------------------
@@ -248,14 +296,13 @@ if ( ! $gd ) {
 cap_reset();
 $glue = cap_glue();
 $key  = 'adc_shapes_block_' . md5( '203.0.113.10' );
+$_POST['adc_shapes_token'] = 'bad';
 for ( $i = 1; $i <= 5; $i++ ) {
-	$_POST = array( 'adc_shapes_token' => 'bad' );
 	$glue->check_submission( 'login' );
 }
 if ( false !== get_transient( $key ) ) {
 	cap_fail( 'block after 5 failures' );
 }
-$_POST = array( 'adc_shapes_token' => 'bad' );
 $glue->check_submission( 'login' );
 if ( false === get_transient( $key ) ) {
 	cap_fail( 'no block after the 6th failure' );
@@ -282,7 +329,7 @@ if ( ! $gd ) {
 cap_reset();
 $glue = cap_glue();
 for ( $i = 0; $i < 10; $i++ ) {
-	$_POST = array( 'adc_shapes_token' => wp_generate_password( 32, false, false ) );
+	$_POST['adc_shapes_token'] = wp_generate_password( 32, false, false );
 	$res   = $glue->check_submission( 'login' );
 	if ( ! is_wp_error( $res ) || 'captcha_expired' !== $res->get_error_code() ) {
 		cap_fail( 'unknown token is captcha_expired', is_wp_error( $res ) ? $res->get_error_code() : 'not an error' );
@@ -294,6 +341,93 @@ if ( false !== get_transient( 'adc_rl_shapes_fail_' . md5( '203.0.113.10' ) ) ) 
 }
 if ( false !== get_transient( 'adc_shapes_block_' . md5( '203.0.113.10' ) ) ) {
 	cap_fail( 'expired submissions set a block' );
+}
+
+// -----------------------------------------------------------------------------
+// 4. Woo login requires shapes; another login without the form stays untouched.
+// A valid answer must not pass if this request lost the transient deletion race.
+// -----------------------------------------------------------------------------
+cap_reset();
+$glue = cap_glue();
+$user = new stdClass();
+if ( ! is_wp_error( $glue->validate_login( $user, 'shopper', 'test-password' ) ) ) {
+	cap_fail( 'Woo login requires a shape captcha' );
+}
+
+$now              = microtime( true );
+$stored           = ADC_Security_Shapes_Generator::generate( shapes_seeded_rand( 42 ) );
+list( $answer, $stored['created'] ) = ideal_human_answer( $stored, shapes_seeded_rand( 63 ), 'p', $now );
+$stored['expires'] = $now + 45;
+$stored['ctx']     = 'login';
+$token             = wp_generate_password( 32, false, false );
+$key               = 'adc_shapes_' . $token;
+set_transient( $key, $stored, 45 );
+$_POST['adc_shapes_token']  = $token;
+$_POST['adc_shapes_answer'] = json_encode( $answer );
+if ( $user !== $glue->validate_login( $user, 'shopper', 'test-password' ) || false !== get_transient( $key ) ) {
+	cap_fail( 'Woo login accepts and consumes a correct shape answer' );
+}
+
+set_transient( $key, $stored, 45 );
+$GLOBALS['test_state']['lost_delete_race'] = true;
+$result = $glue->validate_login( $user, 'shopper', 'test-password' );
+if ( ! is_wp_error( $result ) || 'captcha_expired' !== $result->get_error_code() ) {
+	cap_fail( 'correct shape captcha is rejected if another request claimed it' );
+}
+
+$_POST = array( 'adc_shapes_token' => $token );
+if ( $user !== $glue->validate_login( $user, 'shopper', 'test-password' ) ) {
+	cap_fail( 'signon without either login form ignores unrelated shape input' );
+}
+
+// -----------------------------------------------------------------------------
+// 5. Rotating IPv6 addresses share the generation bucket and failure block.
+// -----------------------------------------------------------------------------
+if ( $gd ) {
+	cap_reset();
+	$glue = new ADC_Security_Shapes_Captcha( array( 'captcha_type' => 'shapes', 'shapes_rate_per_min' => 3 ), new ADC_Security_Captcha() );
+	$GLOBALS['test_state']['ip'] = '2001:db8:1::1';
+	for ( $i = 0; $i < 3; $i++ ) {
+		$res = $glue->build_challenge_response( array( 'ctx' => 'login' ), true );
+		if ( 200 !== $res['status'] ) {
+			cap_fail( 'IPv6 generation bucket admits its configured capacity' );
+		}
+	}
+	$GLOBALS['test_state']['ip'] = '2001:db8:1::2';
+	$res = $glue->build_challenge_response( array( 'ctx' => 'login' ), true );
+	if ( 429 !== $res['status'] || 'rate_limited' !== $res['body']['code'] || 20 !== $res['body']['retry_after'] || '' === $res['body']['message'] ) {
+		cap_fail( 'exhausted IPv6 generation bucket has a clear 429 and retry delay' );
+	}
+
+	$GLOBALS['test_state']['ip'] = '2001:db8:1::1';
+	$_POST['adc_shapes_token']   = 'bad';
+	for ( $i = 0; $i < 6; $i++ ) {
+		$glue->check_submission( 'login' );
+	}
+	$GLOBALS['test_state']['ip'] = '2001:db8:1::3';
+	$res = $glue->build_challenge_response( array( 'ctx' => 'login' ), true );
+	if ( 429 !== $res['status'] || 120 !== $res['body']['retry_after'] ) {
+		cap_fail( 'other IP in the same IPv6 bucket shares the failure block' );
+	}
+}
+
+// -----------------------------------------------------------------------------
+// 6. The AJAX math fallback uses the same signed and single-use challenge.
+// -----------------------------------------------------------------------------
+if ( $gd ) {
+	cap_reset();
+	$glue = new ADC_Security_Shapes_Captcha( array( 'captcha_type' => 'shapes', 'shapes_fallback_enabled' => 1 ), new ADC_Security_Captcha() );
+	$res  = $glue->build_challenge_response( array( 'ctx' => 'login', 'mode' => 'fallback' ), true );
+	$body = $res['body'];
+	if ( 200 !== $res['status'] || array( 'mode', 'token', 'question', 'ttl' ) !== array_keys( $body ) || ! preg_match( '/^([1-9]) \+ ([1-9])$/', $body['question'], $operands ) ) {
+		cap_fail( 'fallback response only exposes the visible question, token and lifetime' );
+	} else {
+		$_POST['adc_math_token']   = $body['token'];
+		$_POST['adc_math_captcha'] = (string) ( (int) $operands[1] + (int) $operands[2] );
+		if ( $user !== $glue->validate_login( $user, 'shopper', 'test-password' ) || ! is_wp_error( $glue->validate_login( $user, 'shopper', 'test-password' ) ) ) {
+			cap_fail( 'Woo shape fallback accepts the correct text answer only once' );
+		}
+	}
 }
 
 // -----------------------------------------------------------------------------

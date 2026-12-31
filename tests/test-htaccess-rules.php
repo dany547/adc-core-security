@@ -85,6 +85,7 @@ $expected_keys = array(
 	'block_xmlrpc_endpoint',
 	'block_sensitive_files',
 	'disable_upload_php',
+	'disable_upgrade_php',
 	'disable_includes_php',
 	'disable_cache_php',
 	'limit_request_body',
@@ -135,6 +136,64 @@ if ( false === $begin_pos || false === $end_pos || false === $debug_pos || $debu
 
 if ( false !== strpos( $with_sensitive, '.well-known' ) ) {
 	$fail( 'The sensitive-file block must not reference /.well-known/.' );
+}
+
+// PHP execution rules: new upgrade rule is opt-in and every rule blocks the
+// full PHP extension list, including pht.
+$without_upgrade = $manager->build_block( array( 'block_xmlrpc_endpoint' ) );
+if ( false !== strpos( $without_upgrade, 'wp-content/upgrade' ) ) {
+	$fail( 'Upgrade-directory rule appeared without disable_upgrade_php selected.' );
+}
+
+if ( false === strpos( $upgrade_block = $manager->build_block( array( 'disable_upgrade_php' ) ), 'wp-content/upgrade/' ) ) {
+	$fail( 'Upgrade-directory rule did not include the wp-content/upgrade path.' );
+}
+foreach ( array( 'wp-content/uploads/', 'wp-content/upgrade/', 'wp-content/cache/', 'wp-includes/' ) as $segment ) {
+	$matched_rule = null;
+	foreach ( $definitions as $definition ) {
+		foreach ( $definition['lines'] as $line ) {
+			$trimmed_line = ltrim( $line );
+			if ( 0 === strpos( $trimmed_line, 'RewriteRule ^' . $segment ) ) {
+				$matched_rule = $trimmed_line;
+			}
+		}
+	}
+	if ( null === $matched_rule ) {
+		$fail( 'Missing PHP blocking rule for ' . $segment );
+	}
+	if ( 1 !== preg_match( '/^RewriteRule (\S+) /', $matched_rule, $matches ) ) {
+		$fail( 'Could not extract rewrite pattern for ' . $segment );
+	}
+	$rewrite_pattern = $matches[1];
+	foreach ( array( '.php', '.php3', '.php5', '.php7', '.php8', '.phtml', '.pht', '.phar' ) as $extension ) {
+		if ( 1 !== preg_match( '#' . $rewrite_pattern . '#', $segment . 'evil' . $extension ) ) {
+			$fail( 'PHP blocking rule for ' . $segment . ' missed ' . $extension );
+		}
+	}
+	if ( 0 !== preg_match( '#' . $rewrite_pattern . '#', $segment . 'photo.jpg' ) ) {
+		$fail( 'PHP blocking rule for ' . $segment . ' blocked a normal image.' );
+	}
+}
+
+foreach ( array( 'disable_upload_php', 'disable_upgrade_php', 'disable_cache_php' ) as $php_rule ) {
+	$lines = implode( "\n", $definitions[ $php_rule ]['lines'] );
+	if ( false === strpos( $lines, '<IfModule mod_rewrite.c>' ) || false === strpos( $lines, '[F,L,NC]' ) ) {
+		$fail( $php_rule . ' must use the mod_rewrite rule format.' );
+	}
+}
+
+// Equivalent nginx snippet is static reference text.
+$snippet = ADC_Security_Htaccess::nginx_snippet();
+if ( ! is_string( $snippet ) || '' === trim( $snippet ) ) {
+	$fail( 'nginx_snippet() returned empty text.' );
+}
+foreach ( array( 'location ~*', 'deny all;', 'wp-content/(?:uploads|upgrade|cache)', 'wp-config\.php', '(?:git|svn)', 'debug\.log' ) as $needle ) {
+	if ( false === strpos( $snippet, $needle ) ) {
+		$fail( 'nginx_snippet() is missing: ' . $needle );
+	}
+}
+if ( $snippet !== ADC_Security_Htaccess::nginx_snippet() ) {
+	$fail( 'nginx_snippet() is not deterministic.' );
 }
 
 // Extract the new FilesMatch pattern and run it the way Apache does (PCRE on the basename).
@@ -236,6 +295,50 @@ file_put_contents( $test_home . '/.htaccess', "# BEGIN ADC Security\nmalformed\n
 $result = $manager->apply( $expected_keys );
 if ( ! is_wp_error( $result ) || 'adc_htaccess_invalid_markers' !== $result->get_error_code() ) {
 	$fail( 'Malformed marker blocks were not rejected.' );
+}
+
+// Backup stays the original file on a second apply, and revert removes only
+// the managed block even across repeated apply/revert cycles.
+$_SERVER['SERVER_SOFTWARE'] = 'LiteSpeed';
+delete_option( ADC_Security_Htaccess::STATE_OPTION );
+delete_option( ADC_Security_Htaccess::BACKUP_OPTION );
+$original = "# Original rules\nRewriteEngine On\n";
+file_put_contents( $test_home . '/.htaccess', $original );
+
+$result = $manager->apply( $expected_keys );
+if ( is_wp_error( $result ) ) {
+	$fail( 'Initial apply for backup test failed: ' . $result->get_error_message() );
+}
+$backup = get_option( ADC_Security_Htaccess::BACKUP_OPTION );
+if ( ! is_array( $backup ) || ! isset( $backup['content'] ) || $original !== $backup['content'] ) {
+	$fail( 'Initial apply did not back up the original .htaccess.' );
+}
+
+file_put_contents( $test_home . '/.htaccess', file_get_contents( $test_home . '/.htaccess' ) . "# Other plugin\n" );
+$result = $manager->apply( array( 'disable_upload_php' ) );
+if ( is_wp_error( $result ) ) {
+	$fail( 'Second apply failed: ' . $result->get_error_message() );
+}
+$backup = get_option( ADC_Security_Htaccess::BACKUP_OPTION );
+if ( ! is_array( $backup ) || ! isset( $backup['content'] ) || $original !== $backup['content'] ) {
+	$fail( 'Second apply overwrote the original backup with a modified file.' );
+}
+
+file_put_contents( $test_home . '/.htaccess', file_get_contents( $test_home . '/.htaccess' ) . "# Third party\n" );
+$result = $manager->revert();
+$expected = $original . "# Other plugin\n# Third party\n";
+if ( is_wp_error( $result ) || $expected !== file_get_contents( $test_home . '/.htaccess' ) ) {
+	$fail( 'Revert did not remove only the managed block after a second apply.' );
+}
+
+$result = $manager->apply( $expected_keys );
+if ( is_wp_error( $result ) ) {
+	$fail( 'Apply after revert failed: ' . $result->get_error_message() );
+}
+file_put_contents( $test_home . '/.htaccess', file_get_contents( $test_home . '/.htaccess' ) . "# Added between cycles\n" );
+$result = $manager->revert();
+if ( is_wp_error( $result ) || $expected . "# Added between cycles\n" !== file_get_contents( $test_home . '/.htaccess' ) ) {
+	$fail( 'Revert restored a stale backup over newer external edits.' );
 }
 
 unlink( $test_home . '/.htaccess' );

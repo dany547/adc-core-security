@@ -253,4 +253,71 @@ $assert( '/.env' === $M::normalize_probe_path( '/%2E%65NV?x=1#top' ), 'Probe pat
 $assert( '/shop/' === $M::normalize_probe_path( 'shop/' ), 'A relative path must gain a leading slash.' );
 $assert( '' === $M::normalize_probe_path( '' ), 'An empty path must normalise to an empty string.' );
 
+// Subdirectory installs strip the home path so /blog/.env is recognised.
+foreach ( array( '/blog/.env', '/blog/.git/config', '/blog/%2e%65nv', '/BLOG/wp-config.php.bak' ) as $sub_probe ) {
+	$assert( $M::is_probe_path( $sub_probe, '/blog' ), 'Subdirectory probe path not matched: ' . $sub_probe . '.' );
+	$assert( $M::is_probe_path( $sub_probe, '/blog/' ), 'Subdirectory probe path (trailing slash base) not matched: ' . $sub_probe . '.' );
+}
+$assert( ! $M::is_probe_path( '/blog/env-variables/', '/blog' ), 'Ordinary subdirectory page must not match as probe.' );
+$assert( ! $M::is_probe_path( '/blogger/.env', '/blog' ), 'Sibling directory sharing prefix must not be stripped.' );
+
+// -------------------------------------------------------------------------
+// Comment shortcode escape (GHSA-cr2m-2j4r-3v3x): attacks vs benign corpus.
+// -------------------------------------------------------------------------
+
+$shortcode_attacks = array(
+	'hex < lowercase'            => array( '[caption id="\x3cimg src=x onerror=alert(1)\x3e"]hi[/caption]', '\x3c' ),
+	'hex < uppercase'            => array( '[gallery ids="\x3Cscript\x3E"]', '\x3C' ),
+	'hex > uppercase X'          => array( '[gallery ids="\X3e"]', '\X3e' ),
+	'hex < leading zeros'        => array( '[caption attr="\x003c"]', '\x003c' ),
+	'hex double quote'           => array( '[caption attr="\x22 onmouseover=alert(1)"]', '\x22' ),
+	'hex single quote'           => array( "[caption attr='\\x27 onclick=alert(1)']", '\x27' ),
+	'octal 3-digit <'            => array( '[caption attr="\074img src=x\076"]', '\074' ),
+	'octal 2-digit <'            => array( '[caption attr="\74img"]', '\74' ),
+	'octal leading zeros <'      => array( '[caption attr="\0074img"]', '\0074' ),
+	'octal 3-digit >'            => array( '[caption attr="\076"]', '\076' ),
+	'octal 2-digit >'            => array( '[caption attr="\76"]', '\76' ),
+	'octal 3-digit double quote' => array( '[caption attr="\042"]', '\042' ),
+	'octal 2-digit double quote' => array( '[caption attr="\42"]', '\42' ),
+	'octal 3-digit single quote' => array( '[caption attr="\047"]', '\047' ),
+	'octal 2-digit single quote' => array( '[caption attr="\47"]', '\47' ),
+	'unclosed inner bracket'     => array( '[caption a="[b" c="\x3c"]', '\x3c' ),
+	'triple backslash before x'  => array( '[caption attr="\\\\\\x3c"]', '\x3c' ),
+);
+
+foreach ( $shortcode_attacks as $label => $case ) {
+	list( $comment, $expected_escape ) = $case;
+	$matched = $M::find_shortcode_escape( $comment );
+	$assert(
+		$expected_escape === $matched,
+		sprintf( 'Shortcode escape attack (%s): expected %s, got %s.', $label, $expected_escape, var_export( $matched, true ) )
+	);
+}
+
+$shortcode_benign = array(
+	'Windows path plain'                => 'C:\Users\admin\Documents\report.txt',
+	'Windows path with octal 074'       => 'Open C:\074\notes\file.txt in Notepad',
+	'Windows path next to plain tag'    => 'See C:\x3c\notes and [note]',
+	'Windows path inside brackets'      => '[C:\Users\admin\Documents\file.txt]',
+	'Regex outside brackets (hex)'      => 'Use /\x3cscript\x3e/i to search HTML tags',
+	'Regex outside brackets (octal)'    => 'Try /\074[^\076]+\076/ in grep',
+	'Regex character class with escape' => 'Match /[\x3c\x3e\x22\x27]/ in JS',
+	'[code] block with hex escape body' => '[code]echo "\x3cscript\x3e";[/code]',
+	'[code] block with attrs & escapes' => '[code lang="php"]$x = "\074";[/code]',
+	'[code] block with C newline'       => '[code lang="c"]printf("hi\n\t\\");[/code]',
+	'Plain brackets text'               => 'See [hello world] and [section 2] for details.',
+	'Array indexing brackets'           => 'Set items[0] = "hello" and items[1] = "world".',
+	'Normal shortcode without escapes'  => '[gallery ids="1,2,3" size="medium"]',
+	'Escaped backslash before x3c'      => '[caption attr="\\\\x3c"]literal[/caption]',
+	'Harmless hex escape in shortcode'  => '[caption attr="\x30\x41"]text[/caption]',
+);
+
+foreach ( $shortcode_benign as $label => $comment ) {
+	$matched = $M::find_shortcode_escape( $comment );
+	$assert(
+		null === $matched,
+		sprintf( 'Benign comment flagged (%s): got %s.', $label, var_export( $matched, true ) )
+	);
+}
+
 echo 'Firewall corpus tests passed.' . PHP_EOL;

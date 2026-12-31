@@ -32,55 +32,48 @@ class ADC_Security_Logger {
      * Constructor.
      */
 	public function __construct() {
-        // Chain to any previously registered error handler instead of replacing it.
-        $this->previous_error_handler = set_error_handler( array( $this, 'handle_error' ) );
+		static $registered = false;
+		if ( $registered ) {
+			return;
+		}
 
-        set_exception_handler( array( $this, 'handle_exception' ) );
-
-        // Only register the shutdown function once per process.
-        static $shutdown_registered = false;
-        if ( ! $shutdown_registered ) {
-            register_shutdown_function( array( $this, 'handle_fatal' ) );
-            $shutdown_registered = true;
-        }
+		// Chain error handlers and leave uncaught exceptions to PHP and WordPress.
+		$this->previous_error_handler = set_error_handler( array( $this, 'handle_error' ) );
+		register_shutdown_function( array( $this, 'handle_fatal' ) );
+		$registered = true;
 	}
 
-    /**
-     * Handle PHP Errors
-     */
-    public function handle_error( $errno, $errstr, $errfile, $errline ) {
-        if ( strpos( $errfile, 'adc-security' ) !== false ) {
-            $this->log( sprintf( 'PHP Error [%d]: %s in %s on line %d', $errno, $errstr, $errfile, $errline ), 'ERROR' );
-        }
-        
-        // Chain to the previously registered error handler if one exists.
-        if ( $this->previous_error_handler && is_callable( $this->previous_error_handler ) ) {
-            return call_user_func( $this->previous_error_handler, $errno, $errstr, $errfile, $errline );
-        }
+	/**
+	 * Handle PHP errors.
+	 */
+	public function handle_error( $errno, $errstr, $errfile, $errline ) {
+		if ( ( error_reporting() & $errno ) && $this->is_plugin_file( $errfile ) ) {
+			$this->log( sprintf( 'PHP Error [%d]: %s in %s on line %d', $errno, $errstr, $errfile, $errline ), 'ERROR' );
+		}
 
-        return false;
-    }
+		// Chain to the previously registered error handler if one exists.
+		if ( $this->previous_error_handler && is_callable( $this->previous_error_handler ) ) {
+			return call_user_func( $this->previous_error_handler, $errno, $errstr, $errfile, $errline );
+		}
 
-    /**
-     * Handle Uncaught Exceptions
-     */
-    public function handle_exception( $exception ) {
-        if ( strpos( $exception->getFile(), 'adc-security' ) !== false ) {
-            $this->log( sprintf( 'Uncaught Exception: %s in %s on line %d', $exception->getMessage(), $exception->getFile(), $exception->getLine() ), 'CRITICAL' );
-        }
-    }
+		return false;
+	}
 
-    /**
-     * Handle Fatal Errors on Shutdown
-     */
-    public function handle_fatal() {
-        $error = error_get_last();
-        if ( $error && ( $error['type'] === E_ERROR || $error['type'] === E_PARSE || $error['type'] === E_COMPILE_ERROR ) ) {
-            if ( strpos( $error['file'], 'adc-security' ) !== false ) {
-                $this->log( sprintf( 'Fatal Error: %s in %s on line %d', $error['message'], $error['file'], $error['line'] ), 'FATAL' );
-            }
-        }
-    }
+	private function is_plugin_file( $file ) {
+		return 0 === strpos( str_replace( '\\', '/', $file ), str_replace( '\\', '/', dirname( __DIR__ ) ) . '/' );
+	}
+
+	/**
+	 * Handle fatal errors on shutdown.
+	 */
+	public function handle_fatal() {
+		$error = error_get_last();
+		if ( $error && in_array( $error['type'], array( E_ERROR, E_PARSE, E_COMPILE_ERROR ), true ) && $this->is_plugin_file( $error['file'] ) ) {
+			// Uncaught exceptions include a trace that can contain sensitive arguments.
+			$message = explode( "\nStack trace:", $error['message'], 2 )[0];
+			$this->log( sprintf( 'Fatal Error: %s in %s on line %d', $message, $error['file'], $error['line'] ), 'FATAL' );
+		}
+	}
 
     /**
      * Log a message

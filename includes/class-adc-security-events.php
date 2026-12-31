@@ -37,6 +37,21 @@ class ADC_Security_Events {
 	const MAX_ROWS = 20000;
 
 	/**
+	 * Format a Unix timestamp in the site's local timezone.
+	 *
+	 * event_time is written with current_time('mysql'), so every comparison
+	 * must use the same local wall-clock time, not UTC.
+	 *
+	 * @param int    $timestamp Unix timestamp.
+	 * @param string $format    Date format.
+	 * @return string
+	 */
+	public static function local_time( $timestamp, $format = 'Y-m-d H:i:s' ) {
+		$formatted = wp_date( $format, (int) $timestamp );
+		return is_string( $formatted ) ? $formatted : '';
+	}
+
+	/**
 	 * Return a human-readable label for an event type.
 	 *
 	 * @param string $type Event type slug.
@@ -155,6 +170,8 @@ class ADC_Security_Events {
 			array(
 				'user_id'  => $user_id,
 				'username' => $user ? $user->user_login : '',
+				'ip'       => ADC_Security_Ip::get_client_ip(),
+				'context'  => array( 'actor_user_id' => get_current_user_id() ),
 			)
 		);
 	}
@@ -167,6 +184,8 @@ class ADC_Security_Events {
 			array(
 				'user_id'  => $user_id,
 				'username' => $user ? $user->user_login : '',
+				'ip'       => ADC_Security_Ip::get_client_ip(),
+				'context'  => array( 'actor_user_id' => get_current_user_id() ),
 			)
 		);
 	}
@@ -177,32 +196,73 @@ class ADC_Security_Events {
 			self::SEVERITY_NOTICE,
 			array(
 				'user_id' => $user_id,
+				'ip'      => ADC_Security_Ip::get_client_ip(),
 				'context' => array(
-					'new_role'  => $role,
-					'old_roles' => $old_roles,
+					'new_role'      => $role,
+					'old_roles'     => $old_roles,
+					'actor_user_id' => get_current_user_id(),
 				),
 			)
 		);
 	}
 
 	public function on_plugin_activated( $plugin ) {
-		self::log( 'plugin_activated', self::SEVERITY_NOTICE, array( 'object' => $plugin ) );
+		self::log(
+			'plugin_activated',
+			self::SEVERITY_NOTICE,
+			array(
+				'object'  => $plugin,
+				'user_id' => get_current_user_id(),
+				'ip'      => ADC_Security_Ip::get_client_ip(),
+			)
+		);
 	}
 
 	public function on_plugin_deactivated( $plugin ) {
-		self::log( 'plugin_deactivated', self::SEVERITY_NOTICE, array( 'object' => $plugin ) );
+		self::log(
+			'plugin_deactivated',
+			self::SEVERITY_NOTICE,
+			array(
+				'object'  => $plugin,
+				'user_id' => get_current_user_id(),
+				'ip'      => ADC_Security_Ip::get_client_ip(),
+			)
+		);
 	}
 
 	public function on_theme_switched( $new_name ) {
-		self::log( 'theme_switched', self::SEVERITY_NOTICE, array( 'object' => $new_name ) );
+		self::log(
+			'theme_switched',
+			self::SEVERITY_NOTICE,
+			array(
+				'object'  => $new_name,
+				'user_id' => get_current_user_id(),
+				'ip'      => ADC_Security_Ip::get_client_ip(),
+			)
+		);
 	}
 
 	public function on_settings_changed( $old_value, $new_value ) {
-		self::log( 'settings_changed', self::SEVERITY_INFO, array() );
+		self::log(
+			'settings_changed',
+			self::SEVERITY_INFO,
+			array(
+				'user_id' => get_current_user_id(),
+				'ip'      => ADC_Security_Ip::get_client_ip(),
+			)
+		);
 	}
 
 	public function on_core_updated( $wp_version ) {
-		self::log( 'core_updated', self::SEVERITY_NOTICE, array( 'object' => $wp_version ) );
+		self::log(
+			'core_updated',
+			self::SEVERITY_NOTICE,
+			array(
+				'object'  => $wp_version,
+				'user_id' => get_current_user_id(),
+				'ip'      => ADC_Security_Ip::get_client_ip(),
+			)
+		);
 	}
 
 	// -------------------------------------------------------------------------
@@ -250,7 +310,7 @@ class ADC_Security_Events {
 
 		$table          = ADC_Security_Install::events_table();
 		$retention_days = (int) apply_filters( 'adc_security_events_retention_days', self::DEFAULT_RETENTION_DAYS );
-		$cutoff         = gmdate( 'Y-m-d H:i:s', time() - ( max( 1, $retention_days ) * DAY_IN_SECONDS ) );
+		$cutoff         = self::local_time( time() - ( max( 1, $retention_days ) * DAY_IN_SECONDS ) );
 
 		$wpdb->query( $wpdb->prepare( "DELETE FROM {$table} WHERE event_time < %s", $cutoff ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedTableName
 

@@ -36,9 +36,11 @@ class ADC_Security_Score {
 	 * @return array{score:int,grade:string,checks:array}
 	 */
 	public static function calculate( array $options, array $htaccess_status = array(), array $keys_status = array(), array $extra = array() ) {
-		$header_toggles = isset( $options['security_header_toggles'] ) && is_array( $options['security_header_toggles'] )
+		$header_definitions = class_exists( 'ADC_Security_Hardening' ) ? ADC_Security_Hardening::get_security_header_definitions() : array();
+		$default_headers    = array_values( array_diff( array_keys( $header_definitions ), array( 'csp' ) ) );
+		$header_toggles     = isset( $options['security_header_toggles'] ) && is_array( $options['security_header_toggles'] )
 			? $options['security_header_toggles']
-			: array();
+			: $default_headers;
 
 		$https              = array_key_exists( 'https', $extra ) ? (bool) $extra['https'] : is_ssl();
 		$default_admin_user = array_key_exists( 'default_admin_user', $extra ) ? (bool) $extra['default_admin_user'] : false;
@@ -46,6 +48,12 @@ class ADC_Security_Score {
 		$admins_without_2fa = array_key_exists( 'admins_without_2fa', $extra ) ? (int) $extra['admins_without_2fa'] : 0;
 		$integrity_issues   = array_key_exists( 'integrity_issues', $extra ) ? $extra['integrity_issues'] : null;
 		$vulnerability_issues = array_key_exists( 'vulnerability_issues', $extra ) ? $extra['vulnerability_issues'] : null;
+
+		$captcha_type   = isset( $options['captcha_type'] ) && is_string( $options['captcha_type'] ) ? $options['captcha_type'] : 'none';
+		$captcha_passed = in_array( $captcha_type, array( 'math', 'shapes', 'turnstile' ), true );
+		if ( 'turnstile' === $captcha_type ) {
+			$captcha_passed = ! empty( $options['turnstile_site_key'] ) && ! empty( $options['turnstile_secret_key'] );
+		}
 
 		$checks = array(
 			array(
@@ -93,66 +101,75 @@ class ADC_Security_Score {
 			array(
 				'id'     => 'hsts',
 				'label'  => 'HTTP Strict Transport Security (HSTS)',
-				'passed' => ! empty( $options['security_headers'] ) && in_array( 'hsts', $header_toggles, true ),
+				'passed' => ! empty( $options['security_headers'] ) && in_array( 'hsts', $header_toggles, true ) && $https,
 				'weight' => 6,
 				'tab'    => 'hardening',
 			),
 			array(
 				'id'     => 'captcha',
 				'label'  => 'Login captcha enabled',
-				'passed' => ! empty( $options['captcha_type'] ) && 'none' !== $options['captcha_type'],
+				'passed' => $captcha_passed,
 				'weight' => 8,
 				'tab'    => 'captcha',
 			),
-			array(
+		);
+
+		if ( ! isset( $htaccess_status['supported'] ) || ! empty( $htaccess_status['supported'] ) ) {
+			$checks[] = array(
 				'id'     => 'htaccess_rules',
 				'label'  => 'Server hardening rules applied',
 				'passed' => ! empty( $htaccess_status['managed'] ),
 				'weight' => 8,
 				'tab'    => 'hardening',
-			),
+			);
+		}
+
+		$checks = array_merge(
+			$checks,
 			array(
-				'id'     => 'keys_rotated',
-				'label'  => 'Security keys rotated at least once',
-				'passed' => ! empty( $keys_status['has_backup'] ),
-				'weight' => 5,
-				'tab'    => 'hardening',
-			),
-			array(
-				'id'     => 'https',
-				'label'  => 'HTTPS active',
-				'passed' => $https,
-				'weight' => 8,
-				'tab'    => '',
-			),
-			array(
-				'id'     => 'no_default_admin',
-				'label'  => 'No administrator uses the "admin" username',
-				'passed' => ! $default_admin_user,
-				'weight' => 8,
-				'tab'    => '',
-			),
-			array(
-				'id'     => 'disable_pingbacks',
-				'label'  => 'XML-RPC pingbacks disabled',
-				'passed' => ! empty( $options['disable_pingbacks'] ),
-				'weight' => 4,
-				'tab'    => 'hardening',
-			),
-			array(
-				'id'     => 'admin_session_expiration',
-				'label'  => 'Admin session expiration enforced',
-				'passed' => ! empty( $options['admin_session_expiration_enabled'] ),
-				'weight' => 4,
-				'tab'    => 'login',
-			),
-			array(
-				'id'     => 'admins_2fa',
-				'label'  => 'All administrators have 2FA enabled',
-				'passed' => 0 === $admins_without_2fa,
-				'weight' => 10,
-				'tab'    => '2fa',
-			),
+				array(
+					'id'     => 'keys_rotated',
+					'label'  => 'Security keys rotated at least once',
+					'passed' => ! empty( $keys_status['has_backup'] ),
+					'weight' => 5,
+					'tab'    => 'hardening',
+				),
+				array(
+					'id'     => 'https',
+					'label'  => 'HTTPS active',
+					'passed' => $https,
+					'weight' => 8,
+					'tab'    => '',
+				),
+				array(
+					'id'     => 'no_default_admin',
+					'label'  => 'No administrator uses the "admin" username',
+					'passed' => ! $default_admin_user,
+					'weight' => 8,
+					'tab'    => '',
+				),
+				array(
+					'id'     => 'disable_pingbacks',
+					'label'  => 'XML-RPC pingbacks disabled',
+					'passed' => ! empty( $options['disable_pingbacks'] ) || ! empty( $options['disable_xmlrpc'] ),
+					'weight' => 4,
+					'tab'    => 'hardening',
+				),
+				array(
+					'id'     => 'admin_session_expiration',
+					'label'  => 'Admin session expiration enforced',
+					'passed' => ! empty( $options['admin_session_expiration_enabled'] ),
+					'weight' => 4,
+					'tab'    => 'login',
+				),
+				array(
+					'id'     => 'admins_2fa',
+					'label'  => 'All administrators have 2FA enabled',
+					'passed' => 0 === $admins_without_2fa,
+					'weight' => 10,
+					'tab'    => '2fa',
+				),
+			)
 		);
 
 		if ( null !== $integrity_issues ) {
@@ -161,7 +178,7 @@ class ADC_Security_Score {
 				'label'  => 'File integrity scan clean',
 				'passed' => 0 === (int) $integrity_issues,
 				'weight' => 8,
-				'tab'    => 'support',
+				'tab'    => 'overview',
 			);
 		}
 
@@ -171,7 +188,7 @@ class ADC_Security_Score {
 				'label'  => 'No vulnerable or unmaintained plugins detected',
 				'passed' => 0 === (int) $vulnerability_issues,
 				'weight' => 6,
-				'tab'    => 'support',
+				'tab'    => 'overview',
 			);
 		}
 
@@ -189,7 +206,7 @@ class ADC_Security_Score {
 			$checks[] = array(
 				'id'     => 'woo_checkout_protection',
 				'label'  => 'WooCommerce checkout abuse protection enabled',
-				'passed' => ! empty( $options['woo_checkout_protection'] ),
+				'passed' => ! empty( $options['woo_checkout_protection'] ) && empty( $options['woo_monitor_mode'] ),
 				'weight' => 6,
 				'tab'    => 'woocommerce',
 			);

@@ -101,17 +101,7 @@ class ADC_Security_Firewall_Matchers {
 			return true;
 		}
 
-		$probe = $value;
-
-		for ( $i = 0; $i < self::MAX_DECODE_PASSES; $i++ ) {
-			$decoded = rawurldecode( $probe );
-
-			if ( $decoded === $probe ) {
-				break;
-			}
-
-			$probe = $decoded;
-		}
+		$probe = self::decode_passes( $value, self::MAX_DECODE_PASSES );
 
 		return false !== strpos( $probe, '..' );
 	}
@@ -224,18 +214,7 @@ class ADC_Security_Firewall_Matchers {
 			return false;
 		}
 
-		$normalised = $route;
-
-		for ( $i = 0; $i < self::MAX_DECODE_PASSES; $i++ ) {
-			$decoded = rawurldecode( $normalised );
-
-			if ( $decoded === $normalised ) {
-				break;
-			}
-
-			$normalised = $decoded;
-		}
-
+		$normalised = self::decode_passes( $route, self::MAX_DECODE_PASSES );
 		$normalised = strtolower( explode( '?', $normalised, 2 )[0] );
 		$normalised = preg_replace( '#/+#', '/', $normalised );
 
@@ -279,12 +258,14 @@ class ADC_Security_Firewall_Matchers {
 	/**
 	 * Normalise a request path for probe matching: drops the query string and
 	 * fragment, decodes up to PROBE_DECODE_PASSES times, lower-cases, collapses
-	 * repeated slashes and makes sure the path starts with "/".
+	 * repeated slashes, strips an optional site base path (for subdirectory
+	 * installs), and makes sure the path starts with "/".
 	 *
-	 * @param string $path Request path, optionally with a query string.
+	 * @param string $path      Request path, optionally with a query string.
+	 * @param string $base_path Optional home_url() path prefix (e.g. "/blog").
 	 * @return string Normalised path, or '' for an unusable value.
 	 */
-	public static function normalize_probe_path( $path ) {
+	public static function normalize_probe_path( $path, $base_path = '' ) {
 		if ( ! is_string( $path ) || '' === $path ) {
 			return '';
 		}
@@ -292,17 +273,7 @@ class ADC_Security_Firewall_Matchers {
 		$path = explode( '?', $path, 2 )[0];
 		$path = explode( '#', $path, 2 )[0];
 		$path = substr( $path, 0, self::PROBE_MAX_LENGTH );
-
-		for ( $i = 0; $i < self::PROBE_DECODE_PASSES; $i++ ) {
-			$decoded = rawurldecode( $path );
-
-			if ( $decoded === $path ) {
-				break;
-			}
-
-			$path = $decoded;
-		}
-
+		$path = self::decode_passes( $path, self::PROBE_DECODE_PASSES );
 		$path = strtolower( $path );
 		$path = (string) preg_replace( '#/+#', '/', $path );
 
@@ -312,6 +283,21 @@ class ADC_Security_Firewall_Matchers {
 
 		if ( '/' !== $path[0] ) {
 			$path = '/' . $path;
+		}
+
+		if ( is_string( $base_path ) && '' !== $base_path ) {
+			$base = explode( '?', $base_path, 2 )[0];
+			$base = explode( '#', $base, 2 )[0];
+			$base = strtolower( (string) preg_replace( '#/+#', '/', $base ) );
+			$base = '/' . trim( $base, '/' );
+
+			if ( '/' !== $base ) {
+				if ( $path === $base ) {
+					$path = '/';
+				} elseif ( 0 === strpos( $path, $base . '/' ) ) {
+					$path = substr( $path, strlen( $base ) );
+				}
+			}
 		}
 
 		return $path;
@@ -326,11 +312,12 @@ class ADC_Security_Firewall_Matchers {
 	 * Matching is a fixed list of string comparisons, so it has no regex
 	 * backtracking. "/.well-known/" is never matched.
 	 *
-	 * @param string $path Request path, optionally with a query string.
+	 * @param string $path      Request path, optionally with a query string.
+	 * @param string $base_path Optional home_url() path prefix (e.g. "/blog").
 	 * @return bool
 	 */
-	public static function is_probe_path( $path ) {
-		$normalised = self::normalize_probe_path( $path );
+	public static function is_probe_path( $path, $base_path = '' ) {
+		$normalised = self::normalize_probe_path( $path, $base_path );
 
 		if ( '' === $normalised ) {
 			return false;
@@ -367,6 +354,102 @@ class ADC_Security_Firewall_Matchers {
 		}
 
 		return false;
+	}
+
+	/**
+	 * Find the first C-style hex or octal escape inside a square-bracket
+	 * shortcode tag that decodes to <, >, " or ' (GHSA-cr2m-2j4r-3v3x).
+	 *
+	 * Returns only the matched escape token (e.g. "\x3c" or "\074") so callers
+	 * can log and fingerprint it without ever storing the comment text.
+	 *
+	 * @param mixed $content Raw comment content.
+	 * @return string|null Matched escape token, or null when safe.
+	 */
+	public static function find_shortcode_escape( $content ) {
+		if ( ! is_string( $content ) || false === strpos( $content, '[' ) || false === strpos( $content, '\\' ) ) {
+			return null;
+		}
+
+		if ( ! preg_match_all( '/\[[a-zA-Z0-9_-]+(?![a-zA-Z0-9_-])([^\]]+)\]/', $content, $tags ) ) {
+			return null;
+		}
+
+		foreach ( $tags[1] as $body ) {
+			if ( false === strpos( $body, '\\' ) ) {
+				continue;
+			}
+
+			if ( ! preg_match_all( '/\\\\(?:[xX]0*+[1-9A-Fa-f][0-9A-Fa-f]?|0++(?:74|76|42|47)|[0-7]{1,3}|.)/s', $body, $escapes ) ) {
+				continue;
+			}
+
+			foreach ( $escapes[0] as $token ) {
+				if ( self::is_dangerous_c_escape( $token ) ) {
+					return $token;
+				}
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * Whether comment content contains a shortcode tag with a C-style escape
+	 * decoding to <, >, " or '.
+	 *
+	 * @param mixed $content Raw comment content.
+	 * @return bool
+	 */
+	public static function has_shortcode_escape( $content ) {
+		return null !== self::find_shortcode_escape( $content );
+	}
+
+	/**
+	 * Whether one backslash escape token is a hex or octal escape that decodes
+	 * to < (0x3c), > (0x3e), " (0x22) or ' (0x27).
+	 *
+	 * @param string $token Backslash token from find_shortcode_escape().
+	 * @return bool
+	 */
+	private static function is_dangerous_c_escape( $token ) {
+		if ( strlen( $token ) < 3 ) {
+			return false;
+		}
+
+		$targets = array( 0x3c, 0x3e, 0x22, 0x27 );
+
+		if ( 'x' === $token[1] || 'X' === $token[1] ) {
+			$hex = substr( $token, 2 );
+			return '' !== $hex && ctype_xdigit( $hex ) && in_array( hexdec( $hex ), $targets, true );
+		}
+
+		$oct = substr( $token, 1 );
+		return 1 === preg_match( '/^[0-7]+$/D', $oct ) && in_array( octdec( $oct ), $targets, true );
+	}
+
+	/**
+	 * Repeatedly rawurldecode() a string up to $max_passes times, stopping
+	 * early once a pass produces no change.
+	 *
+	 * @param string $value      Encoded value.
+	 * @param int    $max_passes Maximum decode passes.
+	 * @return string
+	 */
+	private static function decode_passes( $value, $max_passes ) {
+		$decoded = $value;
+
+		for ( $i = 0; $i < $max_passes; $i++ ) {
+			$next = rawurldecode( $decoded );
+
+			if ( $next === $decoded ) {
+				break;
+			}
+
+			$decoded = $next;
+		}
+
+		return $decoded;
 	}
 
 	/**

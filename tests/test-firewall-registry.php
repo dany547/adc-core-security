@@ -22,17 +22,19 @@ $assert = static function ( $condition, $message ) use ( $fail ) {
 
 $R = 'ADC_Security_Firewall_Registry';
 
-$rest  = 'block_rest_batch_unauth';
-$author = 'reject_author_query_injection';
-$lfi   = 'block_page_template_traversal';
+$rest      = 'block_rest_batch_unauth';
+$author    = 'reject_author_query_injection';
+$lfi       = 'block_page_template_traversal';
+$shortcode = 'block_comment_shortcode_escape';
 
 $enforce = array(
 	'enabled' => 1,
 	'mode'    => 'enforce',
 	'rules'   => array(
-		$rest   => 'on',
-		$author => 'on',
-		$lfi    => 'on',
+		$rest      => 'on',
+		$author    => 'on',
+		$lfi       => 'on',
+		$shortcode => 'on',
 	),
 );
 
@@ -44,14 +46,14 @@ $probe  = 'block_vulnerability_probes';
 $search = 'limit_anonymous_search';
 
 $assert(
-	array( $rest, $author, $lfi, $probe, $search ) === $R::get_rule_ids(),
-	'Expected the three CVE rule ids, then the two generic rule ids, in registry order.'
+	array( $rest, $author, $lfi, $shortcode, $probe, $search ) === $R::get_rule_ids(),
+	'Expected the four CVE rule ids, then the two generic rule ids, in registry order.'
 );
 $assert(
-	array( $rest, $author, $lfi, $probe, $search ) === array_keys( $R::all() ),
+	array( $rest, $author, $lfi, $shortcode, $probe, $search ) === array_keys( $R::all() ),
 	'Rule ids must match the keys returned by all().'
 );
-$assert( ! $R::is_generic( $rest ) && ! $R::is_generic( $author ) && ! $R::is_generic( $lfi ), 'CVE rules must not be generic.' );
+$assert( ! $R::is_generic( $rest ) && ! $R::is_generic( $author ) && ! $R::is_generic( $lfi ) && ! $R::is_generic( $shortcode ), 'CVE rules must not be generic.' );
 $assert( $R::is_generic( $probe ) && $R::is_generic( $search ), 'Both generic rules must be generic.' );
 $assert( ! $R::is_generic( 'not_a_rule' ), 'Unknown ids must not be generic.' );
 $assert( 'cve' === $R::all()[ $rest ]['kind'] && 'generic' === $R::all()[ $probe ]['kind'], 'Rule kind must be cve or generic.' );
@@ -113,28 +115,43 @@ $assert(
 
 // -------------------------------------------------------------------------
 // Status matrix: state per version for each rule (enforce mode, rule on).
-// Columns: block_rest_batch_unauth, reject_author_query_injection, block_page_template_traversal
+// Columns: block_rest_batch_unauth, reject_author_query_injection, block_page_template_traversal, block_comment_shortcode_escape
 // -------------------------------------------------------------------------
 
 $matrix = array(
-	//  version         REST batch    author__not_in   page-template
-	'6.8.5'        => array( 'not_needed', 'active',     'active' ),
-	'6.8.6'        => array( 'not_needed', 'not_needed', 'active' ),
-	'6.9.4'        => array( 'active',     'active',     'active' ),
-	'6.9.5'        => array( 'not_needed', 'not_needed', 'active' ),
-	'7.0.1'        => array( 'active',     'active',     'active' ),
-	'7.0.2'        => array( 'not_needed', 'not_needed', 'active' ),
-	'7.1.1'        => array( 'not_needed', 'not_needed', 'active' ),
-	'7.1.2'        => array( 'not_needed', 'not_needed', 'not_needed' ),
-	'7.2-beta1'    => array( 'not_needed', 'not_needed', 'not_needed' ),
-	''             => array( 'active',     'active',     'active' ),
-	'garbage'      => array( 'active',     'active',     'active' ),
-	'4.6.9'        => array( 'not_needed', 'not_needed', 'not_needed' ),
-	'4.7.36'       => array( 'not_needed', 'not_needed', 'active' ),
-	'4.7.37'       => array( 'not_needed', 'not_needed', 'not_needed' ),
+	//  version         REST batch    author__not_in   page-template   shortcode-escape
+	'6.8.5'        => array( 'not_needed', 'active',     'active',     'active' ),
+	'6.8.6'        => array( 'not_needed', 'not_needed', 'active',     'active' ),
+	'6.8.13'       => array( 'not_needed', 'not_needed', 'not_needed', 'not_needed' ),
+	'6.9.4'        => array( 'active',     'active',     'active',     'active' ),
+	'6.9.5-RC1'    => array( 'active',     'active',     'active',     'active' ),
+	'6.9.5'        => array( 'not_needed', 'not_needed', 'active',     'active' ),
+	'6.9.11'       => array( 'not_needed', 'not_needed', 'not_needed', 'active' ),
+	'6.9.12'       => array( 'not_needed', 'not_needed', 'not_needed', 'not_needed' ),
+	'7.0.1'        => array( 'active',     'active',     'active',     'active' ),
+	'7.0.2'        => array( 'not_needed', 'not_needed', 'active',     'active' ),
+	'7.0.8'        => array( 'not_needed', 'not_needed', 'not_needed', 'active' ),
+	'7.0.9'        => array( 'not_needed', 'not_needed', 'not_needed', 'not_needed' ),
+	'7.1.1'        => array( 'not_needed', 'not_needed', 'active',     'active' ),
+	'7.1.2-beta1'  => array( 'not_needed', 'not_needed', 'active',     'active' ),
+	'7.1.2'        => array( 'not_needed', 'not_needed', 'not_needed', 'active' ),
+	'7.1.4'        => array( 'not_needed', 'not_needed', 'not_needed', 'active' ),
+	'7.1.5-RC1'    => array( 'not_needed', 'not_needed', 'not_needed', 'active' ),
+	'7.1.5'        => array( 'not_needed', 'not_needed', 'not_needed', 'not_needed' ),
+	'7.2-beta1'    => array( 'not_needed', 'not_needed', 'not_needed', 'not_needed' ),
+	''             => array( 'active',     'active',     'active',     'active' ),
+	'garbage'      => array( 'active',     'active',     'active',     'active' ),
+	'4.6.9'        => array( 'not_needed', 'not_needed', 'not_needed', 'not_needed' ),
+	'4.7.36'       => array( 'not_needed', 'not_needed', 'active',     'active' ),
+	'4.7.37'       => array( 'not_needed', 'not_needed', 'not_needed', 'active' ),
+	'4.7.40'       => array( 'not_needed', 'not_needed', 'not_needed', 'not_needed' ),
+	'5.7.19'       => array( 'not_needed', 'not_needed', 'not_needed', 'active' ),
+	'5.7.22'       => array( 'not_needed', 'not_needed', 'not_needed', 'not_needed' ),
+	'5.8.19'       => array( 'not_needed', 'not_needed', 'not_needed', 'active' ),
+	'5.8.20'       => array( 'not_needed', 'not_needed', 'not_needed', 'not_needed' ),
 );
 
-$rule_order = array( $rest, $author, $lfi );
+$rule_order = array( $rest, $author, $lfi, $shortcode );
 
 foreach ( $matrix as $version => $expected ) {
 	foreach ( $rule_order as $index => $rule_id ) {
@@ -269,5 +286,10 @@ foreach ( $R::all() as $id => $rule ) {
 $assert( 'CVE-2026-63030' === $R::all()[ $rest ]['cve'], 'REST batch rule must reference CVE-2026-63030.' );
 $assert( 'CVE-2026-60137' === $R::all()[ $author ]['cve'], 'Author rule must reference CVE-2026-60137.' );
 $assert( 'CVE-2026-87902' === $R::all()[ $lfi ]['cve'], 'Traversal rule must reference CVE-2026-87902.' );
+$assert( 'GHSA-cr2m-2j4r-3v3x' === $R::all()[ $shortcode ]['cve'], 'Shortcode escape rule must reference GHSA-cr2m-2j4r-3v3x.' );
+$assert( 'Comment shortcode escape (stored XSS)' === $R::all()[ $shortcode ]['title'], 'Unexpected title for shortcode escape rule.' );
+$assert( 'high' === $R::all()[ $shortcode ]['severity'], 'Shortcode escape rule severity must be high.' );
+$assert( true === $R::all()[ $shortcode ]['requires_unauth'], 'Shortcode escape rule must require_unauth.' );
+$assert( 25 === count( $R::all()[ $shortcode ]['fixed'] ), 'Shortcode escape rule must list all 25 fixed branches.' );
 
 echo 'Firewall registry tests passed.' . PHP_EOL;

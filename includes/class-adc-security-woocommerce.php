@@ -60,6 +60,16 @@ class ADC_Security_Woocommerce {
 	private $review_reasons = array();
 
 	/**
+	 * Registration decisions already evaluated in this request, keyed by
+	 * normalised email, so woocommerce_register_post does not double-count
+	 * requests already checked by woocommerce_process_registration_errors or
+	 * checkout validation.
+	 *
+	 * @var array
+	 */
+	private $evaluated_registrations = array();
+
+	/**
 	 * Captcha module, reused for the optional Turnstile challenge.
 	 *
 	 * @var ADC_Security_Captcha|null
@@ -91,7 +101,9 @@ class ADC_Security_Woocommerce {
 			return;
 		}
 
-		$this->options = get_option( ADC_Security_Settings::OPTION_NAME, array() );
+		$this->options                 = get_option( ADC_Security_Settings::OPTION_NAME, array() );
+		$this->review_reasons          = array();
+		$this->evaluated_registrations = array();
 
 		if ( ! $this->is_enabled( 'woo_checkout_protection' ) && ! $this->is_enabled( 'woo_registration_protection' ) ) {
 			return;
@@ -121,6 +133,8 @@ class ADC_Security_Woocommerce {
 		if ( $this->is_enabled( 'woo_checkout_protection' ) ) {
 			add_action( 'woocommerce_checkout_order_created', array( $this, 'record_order' ), 10, 1 );
 			add_action( 'woocommerce_store_api_checkout_order_processed', array( $this, 'record_order' ), 10, 1 );
+			add_action( 'woocommerce_before_pay_action', array( $this, 'validate_classic_order_pay' ), 10, 1 );
+			add_filter( 'woocommerce_add_payment_method_form_is_valid', array( $this, 'validate_add_payment_method' ), 10, 1 );
 			add_action( 'template_redirect', array( $this, 'mark_session_started' ) );
 			add_action( 'woocommerce_order_status_failed', array( $this, 'handle_failed_order' ), 10, 2 );
 			// Official HPOS recipe: add_meta_box on shop_order or wc_get_page_screen_id( 'shop-order' ).
@@ -168,7 +182,7 @@ class ADC_Security_Woocommerce {
 		$email = is_array( $data ) && isset( $data['billing_email'] ) ? $data['billing_email'] : '';
 
 		if ( $this->is_enabled( 'woo_checkout_protection' ) ) {
-			$reason = $this->evaluate_checkout( $this->identity_from_checkout_data( $data ), 'classic' );
+			$reason = $this->evaluate_checkout( $this->build_identity( $data ), 'classic' );
 			if ( is_array( $reason ) ) {
 				$errors->add( 'adc_security_' . $reason['code'], $reason['message'] );
 				return;
@@ -201,7 +215,7 @@ class ADC_Security_Woocommerce {
 		$email = ( $customer instanceof WC_Customer ) ? (string) $customer->get_billing_email() : '';
 
 		if ( $this->is_enabled( 'woo_checkout_protection' ) ) {
-			$reason = $this->evaluate_checkout( $this->identity_from_customer( $customer ), 'store-api' );
+			$reason = $this->evaluate_checkout( $this->build_identity( $customer ), 'store-api' );
 			if ( is_array( $reason ) ) {
 				$this->abort_store_api_checkout( $reason );
 			}
@@ -233,6 +247,60 @@ class ADC_Security_Woocommerce {
 		// should be unreachable. Never let a missing class allow the order.
 		$this->log( 'woo_checkout_blocked', ADC_Security_Ip::get_client_ip(), 'store-api', array( 'reason' => $reason['code'] ) );
 		throw new Exception( $reason['message'] ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped
+	}
+
+	/**
+	 * Throttle classic order-pay submissions under the checkout attempt limit.
+	 *
+	 * WooCommerce skips payment processing when an error notice is added here.
+	 *
+	 * @param mixed $order Order being paid.
+	 */
+	public function validate_classic_order_pay( $order = null ) {
+		if ( $this->is_exempt_request() ) {
+			return;
+		}
+
+		$email    = ( $order instanceof WC_Order ) ? (string) $order->get_billing_email() : '';
+		$decision = $this->check_checkout_attempt_limit(
+			ADC_Security_Ip::get_client_ip(),
+			microtime( true ),
+			$email,
+			array( 'source' => 'order-pay' )
+		);
+
+		if ( is_array( $decision ) && function_exists( 'wc_add_notice' ) ) {
+			wc_add_notice( $decision['message'], 'error' );
+		}
+	}
+
+	/**
+	 * Throttle My Account add-payment-method submissions under the checkout attempt limit.
+	 *
+	 * @param bool $is_valid Whether the form is valid so far.
+	 * @return bool
+	 */
+	public function validate_add_payment_method( $is_valid ) {
+		if ( ! $is_valid || $this->is_exempt_request() ) {
+			return $is_valid;
+		}
+
+		$decision = $this->check_checkout_attempt_limit(
+			ADC_Security_Ip::get_client_ip(),
+			microtime( true ),
+			'',
+			array( 'source' => 'add-payment-method' )
+		);
+
+		if ( ! is_array( $decision ) ) {
+			return $is_valid;
+		}
+
+		if ( function_exists( 'wc_add_notice' ) ) {
+			wc_add_notice( $decision['message'], 'error' );
+		}
+
+		return false;
 	}
 
 	/**
@@ -369,14 +437,14 @@ class ADC_Security_Woocommerce {
 			return;
 		}
 
-		$now    = microtime( true );
-		$window = $this->order_window_seconds();
-		$email  = (string) $order->get_billing_email();
+		$now       = microtime( true );
+		$window    = $this->order_window_seconds();
+		$email_key = $this->email_counter_key( 'adc_woo_fail_mail_', (string) $order->get_billing_email() );
 
-		$this->bump_counter( 'adc_woo_fail_ip_' . md5( $ip ), $now, $window );
+		$this->bump_counter( $this->ip_counter_key( 'adc_woo_fail_ip_', $ip ), $now, $window );
 
-		if ( '' !== $email ) {
-			$this->bump_counter( 'adc_woo_fail_mail_' . md5( strtolower( trim( $email ) ) ), $now, $window );
+		if ( '' !== $email_key ) {
+			$this->bump_counter( $email_key, $now, $window );
 		}
 	}
 
@@ -601,23 +669,29 @@ class ADC_Security_Woocommerce {
 			return;
 		}
 
+		// Payment retries (e.g. Store API order-pay) reuse an existing order; never count it twice.
+		if ( '' !== (string) $order->get_meta( '_adc_security_order_ip' ) ) {
+			return;
+		}
+
 		$ip = ADC_Security_Ip::get_client_ip();
 
 		if ( '' === $ip || $this->is_allowlisted_ip( $ip ) ) {
 			return;
 		}
 
-		$now    = microtime( true );
-		$window = $this->order_window_seconds();
-		$email  = (string) $order->get_billing_email();
+		$now      = microtime( true );
+		$window   = $this->order_window_seconds();
+		$identity = $this->build_identity( $order );
+		$email    = ADC_Security_Woo_Rules::normalize_email( $this->identity_value( $identity, 'email' ) );
 
-		$this->bump_counter( 'adc_woo_ord_ip_' . md5( $ip ), $now, $window );
+		$this->bump_counter( $this->ip_counter_key( 'adc_woo_ord_ip_', $ip ), $now, $window );
 
-		if ( '' !== $email ) {
-			$this->bump_counter( 'adc_woo_ord_mail_' . md5( strtolower( trim( $email ) ) ), $now, $window, $email );
+		foreach ( $this->identity_order_keys( $identity ) as $key ) {
+			if ( '' !== $key ) {
+				$this->bump_counter( $key, $now, $window, $email );
+			}
 		}
-
-		$this->bump_identity_counters( $this->identity_from_order( $order ), $now, $window, $email );
 
 		// Keep the connecting IP on the order for manual fraud review (underscore-prefixed meta).
 		$order->update_meta_data( '_adc_security_order_ip', $ip );
@@ -625,6 +699,7 @@ class ADC_Security_Woocommerce {
 		if ( ! empty( $this->review_reasons ) ) {
 			$order->update_meta_data( '_adc_security_review', 1 );
 			$order->update_meta_data( '_adc_security_review_reasons', implode( ', ', $this->review_reasons ) );
+			$this->review_reasons = array();
 		}
 
 		$order->save_meta_data();
@@ -681,7 +756,12 @@ class ADC_Security_Woocommerce {
 	}
 
 	/**
-	 * Validate the WooCommerce My Account registration form (legacy hook).
+	 * Validate customer creation via wc_create_new_customer().
+	 *
+	 * Skips re-evaluation when woocommerce_process_registration_errors or
+	 * checkout validation already checked this email in the current request,
+	 * and uses the generic 'customer' source so the My Account form toggle
+	 * never blocks checkout account creation.
 	 *
 	 * @param string   $username Submitted username (unused).
 	 * @param string   $email    Submitted email.
@@ -689,7 +769,20 @@ class ADC_Security_Woocommerce {
 	 * @return WP_Error
 	 */
 	public function validate_woo_registration_action( $username, $email, $errors ) {
-		return $this->add_registration_error( $errors, $email, 'my-account' );
+		$key = ADC_Security_Woo_Rules::normalize_email( $email );
+
+		if ( array_key_exists( $key, $this->evaluated_registrations ) ) {
+			$decision = $this->evaluated_registrations[ $key ];
+			unset( $this->evaluated_registrations[ $key ] );
+
+			if ( is_array( $decision ) && $errors instanceof WP_Error && ! in_array( 'adc_security_registration_blocked', $errors->get_error_codes(), true ) ) {
+				$errors->add( 'adc_security_registration_blocked', $decision['message'] );
+			}
+
+			return $errors;
+		}
+
+		return $this->add_registration_error( $errors, $email, 'customer' );
 	}
 
 	/**
@@ -909,15 +1002,8 @@ class ADC_Security_Woocommerce {
 		}
 
 		// 4. Per-IP checkout attempt throttle.
-		$limit = (int) $this->option( 'woo_checkout_rate_limit', 30 );
-		if ( null === $decision && $limit > 0 ) {
-			$attempt = $this->consume_attempt( 'adc_woo_try_' . md5( $ip ), $now, self::CHECKOUT_WINDOW, $limit );
-
-			if ( $attempt['exceeded'] ) {
-				$context['count'] = $attempt['count'];
-				$context['limit'] = $limit;
-				$decision = $this->flag_or_block( 'woo_checkout', 'rate_limit', $this->checkout_message(), $email, $ip, $context );
-			}
+		if ( null === $decision ) {
+			$decision = $this->check_checkout_attempt_limit( $ip, $now, $email, $context );
 		}
 
 		// 5. Order velocity per IP, email, phone and billing address.
@@ -964,60 +1050,64 @@ class ADC_Security_Woocommerce {
 		return $decision;
 	}
 
+	/**
+	 * Enforce the per-IP checkout attempt limit across checkout, order-pay and
+	 * add-payment-method requests.
+	 *
+	 * @param string $ip      Client IP.
+	 * @param float  $now     Current timestamp.
+	 * @param string $email   Billing email, when known.
+	 * @param array  $context Extra log context (must include 'source').
+	 * @return array|null Block decision when limited and blocking is enabled.
+	 */
+	private function check_checkout_attempt_limit( $ip, $now, $email, array $context ) {
+		$limit = (int) $this->option( 'woo_checkout_rate_limit', 30 );
+
+		if ( $limit <= 0 ) {
+			return null;
+		}
+
+		$attempt = $this->consume_attempt( $this->ip_counter_key( 'adc_woo_try_', $ip ), $now, self::CHECKOUT_WINDOW, $limit );
+
+		if ( ! $attempt['exceeded'] ) {
+			return null;
+		}
+
+		$context['count'] = $attempt['count'];
+		$context['limit'] = $limit;
+
+		return $this->flag_or_block( 'woo_checkout', 'rate_limit', $this->checkout_message(), $email, $ip, $context );
+	}
+
 	// -------------------------------------------------------------------------
 	// Request identity
 	// -------------------------------------------------------------------------
 
 	/**
-	 * Build the checkout identity from classic checkout data.
+	 * Build the checkout identity from posted checkout data, a WC_Customer or a WC_Order.
 	 *
-	 * @param mixed $data Posted checkout data.
+	 * @param mixed $source Posted checkout data array, WC_Customer or WC_Order.
 	 * @return array
 	 */
-	private function identity_from_checkout_data( $data ) {
-		return array(
-			'email'    => is_array( $data ) && isset( $data['billing_email'] ) ? $data['billing_email'] : '',
-			'phone'    => is_array( $data ) && isset( $data['billing_phone'] ) ? $data['billing_phone'] : '',
-			'address'  => is_array( $data ) && isset( $data['billing_address_1'] ) ? $data['billing_address_1'] : '',
-			'postcode' => is_array( $data ) && isset( $data['billing_postcode'] ) ? $data['billing_postcode'] : '',
-		);
-	}
+	private function build_identity( $source ) {
+		if ( is_array( $source ) ) {
+			return array(
+				'email'    => isset( $source['billing_email'] ) ? $source['billing_email'] : '',
+				'phone'    => isset( $source['billing_phone'] ) ? $source['billing_phone'] : '',
+				'address'  => isset( $source['billing_address_1'] ) ? $source['billing_address_1'] : '',
+				'postcode' => isset( $source['billing_postcode'] ) ? $source['billing_postcode'] : '',
+			);
+		}
 
-	/**
-	 * Build the checkout identity from a Store API customer object.
-	 *
-	 * @param mixed $customer WC_Customer built from the request.
-	 * @return array
-	 */
-	private function identity_from_customer( $customer ) {
-		if ( ! $customer instanceof WC_Customer ) {
+		if ( ! ( $source instanceof WC_Customer ) && ! ( $source instanceof WC_Order ) ) {
 			return array();
 		}
 
 		return array(
-			'email'    => (string) $customer->get_billing_email(),
-			'phone'    => method_exists( $customer, 'get_billing_phone' ) ? (string) $customer->get_billing_phone() : '',
-			'address'  => method_exists( $customer, 'get_billing_address_1' ) ? (string) $customer->get_billing_address_1() : '',
-			'postcode' => method_exists( $customer, 'get_billing_postcode' ) ? (string) $customer->get_billing_postcode() : '',
-		);
-	}
-
-	/**
-	 * Build the checkout identity from a stored order.
-	 *
-	 * @param mixed $order WC_Order.
-	 * @return array
-	 */
-	private function identity_from_order( $order ) {
-		if ( ! $order instanceof WC_Order ) {
-			return array();
-		}
-
-		return array(
-			'email'    => (string) $order->get_billing_email(),
-			'phone'    => method_exists( $order, 'get_billing_phone' ) ? (string) $order->get_billing_phone() : '',
-			'address'  => method_exists( $order, 'get_billing_address_1' ) ? (string) $order->get_billing_address_1() : '',
-			'postcode' => method_exists( $order, 'get_billing_postcode' ) ? (string) $order->get_billing_postcode() : '',
+			'email'    => method_exists( $source, 'get_billing_email' ) ? (string) $source->get_billing_email() : '',
+			'phone'    => method_exists( $source, 'get_billing_phone' ) ? (string) $source->get_billing_phone() : '',
+			'address'  => method_exists( $source, 'get_billing_address_1' ) ? (string) $source->get_billing_address_1() : '',
+			'postcode' => method_exists( $source, 'get_billing_postcode' ) ? (string) $source->get_billing_postcode() : '',
 		);
 	}
 
@@ -1133,24 +1223,26 @@ class ADC_Security_Woocommerce {
 	 * Evaluate every account-creation rule for the current request.
 	 *
 	 * @param string $email  Submitted email, when known.
-	 * @param string $source 'my-account', 'wp-register' or 'checkout'.
+	 * @param string $source 'my-account', 'wp-register', 'checkout' or 'customer'.
 	 * @return array|null array( 'code' => string, 'message' => string ) when the
 	 *                    account must not be created, null otherwise.
 	 */
 	private function evaluate_registration( $email, $source ) {
-		$ip      = ADC_Security_Ip::get_client_ip();
-		$context = array( 'source' => $source );
+		$ip       = ADC_Security_Ip::get_client_ip();
+		$context  = array( 'source' => $source );
+		$decision = null;
 
 		// The My Account form toggle also closes the direct POST bypass.
 		if ( 'my-account' === $source && $this->is_enabled( 'woo_registration_disable_myaccount_form' ) ) {
-			return $this->flag_or_block( 'woo_registration', 'form_disabled', $this->registration_message(), $email, $ip, $context );
+			$decision = $this->flag_or_block( 'woo_registration', 'form_disabled', $this->registration_message(), $email, $ip, $context );
+			$this->remember_registration_evaluation( $email, $source, $decision );
+			return $decision;
 		}
 
 		if ( $this->is_exempt_request() ) {
+			$this->remember_registration_evaluation( $email, $source, null );
 			return null;
 		}
-
-		$decision = null;
 
 		// 1. Honeypot.
 		if ( $this->is_enabled( 'woo_registration_honeypot' ) && $this->honeypot_filled() ) {
@@ -1160,12 +1252,12 @@ class ADC_Security_Woocommerce {
 		// 2. Per-IP registration throttle.
 		$limit = (int) $this->option( 'woo_registration_rate_limit', 10 );
 		if ( null === $decision && $limit > 0 ) {
-			$attempt = $this->consume_attempt( 'adc_woo_reg_' . md5( $ip ), microtime( true ), self::REGISTRATION_WINDOW, $limit );
+			$attempt = $this->consume_attempt( $this->ip_counter_key( 'adc_woo_reg_', $ip ), microtime( true ), self::REGISTRATION_WINDOW, $limit );
 
 			if ( $attempt['exceeded'] ) {
 				$context['count'] = $attempt['count'];
 				$context['limit'] = $limit;
-				$decision = $this->flag_or_block( 'woo_registration', 'rate_limit', $this->registration_message(), $email, $ip, $context );
+				$decision         = $this->flag_or_block( 'woo_registration', 'rate_limit', $this->registration_message(), $email, $ip, $context );
 			}
 		}
 
@@ -1174,7 +1266,25 @@ class ADC_Security_Woocommerce {
 			$decision = $this->flag_or_block( 'woo_registration', 'email_domain', $this->registration_message(), $email, $ip, $context );
 		}
 
+		$this->remember_registration_evaluation( $email, $source, $decision );
+
 		return $decision;
+	}
+
+	/**
+	 * Remember a My Account or checkout registration decision for this request
+	 * so the downstream woocommerce_register_post hook does not count it twice.
+	 *
+	 * @param string     $email    Submitted email.
+	 * @param string     $source   Registration source.
+	 * @param array|null $decision Evaluation result.
+	 */
+	private function remember_registration_evaluation( $email, $source, $decision ) {
+		if ( 'my-account' !== $source && 'checkout' !== $source ) {
+			return;
+		}
+
+		$this->evaluated_registrations[ ADC_Security_Woo_Rules::normalize_email( $email ) ] = $decision;
 	}
 
 	/**
@@ -1199,7 +1309,7 @@ class ADC_Security_Woocommerce {
 
 		$limit = (int) $this->option( 'woo_registration_rate_limit', 10 );
 		if ( null === $decision && $limit > 0 ) {
-			$attempt = $this->consume_attempt( 'adc_woo_lost_' . md5( $ip ), microtime( true ), self::REGISTRATION_WINDOW, $limit );
+			$attempt = $this->consume_attempt( $this->ip_counter_key( 'adc_woo_lost_', $ip ), microtime( true ), self::REGISTRATION_WINDOW, $limit );
 
 			if ( $attempt['exceeded'] ) {
 				$context['count'] = $attempt['count'];
@@ -1221,11 +1331,10 @@ class ADC_Security_Woocommerce {
 	 */
 	private function check_order_velocity( array $identity, $ip, $now ) {
 		$window = $this->order_window_seconds();
-		$email  = isset( $identity['email'] ) ? (string) $identity['email'] : '';
 
 		$ip_limit = (int) $this->option( 'woo_order_ip_limit', 10 );
 		if ( $ip_limit > 0 ) {
-			$count = ADC_Security_Woo_Rules::window_count( get_transient( 'adc_woo_ord_ip_' . md5( $ip ) ), $now, $window );
+			$count = ADC_Security_Woo_Rules::window_count( get_transient( $this->ip_counter_key( 'adc_woo_ord_ip_', $ip ) ), $now, $window );
 
 			if ( ADC_Security_Woo_Rules::is_over_limit( $count, $ip_limit ) ) {
 				return array(
@@ -1236,65 +1345,45 @@ class ADC_Security_Woocommerce {
 			}
 		}
 
-		if ( '' !== trim( $email ) ) {
-			$email_limit = (int) $this->option( 'woo_order_email_limit', 20 );
-
-			if ( $email_limit > 0 ) {
-				$state = get_transient( 'adc_woo_ord_mail_' . md5( strtolower( trim( $email ) ) ) );
-				$count = ADC_Security_Woo_Rules::window_count( $state, $now, $window );
-
-				if ( ADC_Security_Woo_Rules::is_over_limit( $count, $email_limit ) ) {
-					return array(
-						'code'    => 'order_limit_email',
-						'count'   => $count,
-						'limit'   => $email_limit,
-						'context' => array( 'distinct' => ADC_Security_Woo_Rules::window_distinct( $state ) ),
-					);
-				}
-			}
-		}
-
-		$phone     = $this->identity_value( $identity, 'phone' );
-		$phone_key = ADC_Security_Woo_Rules::normalize_phone( $phone );
-
-		if ( '' !== $phone_key ) {
-			$phone_limit = (int) $this->option( 'woo_order_phone_limit', 5 );
-
-			if ( $phone_limit > 0 ) {
-				$state = get_transient( 'adc_woo_ord_phone_' . md5( $phone_key ) );
-				$count = ADC_Security_Woo_Rules::window_count( $state, $now, $window );
-
-				if ( ADC_Security_Woo_Rules::is_over_limit( $count, $phone_limit ) ) {
-					return array(
-						'code'    => 'order_limit_phone',
-						'count'   => $count,
-						'limit'   => $phone_limit,
-						'context' => array( 'distinct' => ADC_Security_Woo_Rules::window_distinct( $state ) ),
-					);
-				}
-			}
-		}
-
-		$address_key = ADC_Security_Woo_Rules::normalize_address(
-			$this->identity_value( $identity, 'address' ),
-			$this->identity_value( $identity, 'postcode' )
+		$keys   = $this->identity_order_keys( $identity );
+		$checks = array(
+			'email'   => array(
+				'option'  => 'woo_order_email_limit',
+				'default' => 20,
+				'code'    => 'order_limit_email',
+			),
+			'phone'   => array(
+				'option'  => 'woo_order_phone_limit',
+				'default' => 5,
+				'code'    => 'order_limit_phone',
+			),
+			'address' => array(
+				'option'  => 'woo_order_address_limit',
+				'default' => 5,
+				'code'    => 'order_limit_address',
+			),
 		);
 
-		if ( '' !== $address_key ) {
-			$address_limit = (int) $this->option( 'woo_order_address_limit', 5 );
+		foreach ( $checks as $field => $spec ) {
+			if ( '' === $keys[ $field ] ) {
+				continue;
+			}
 
-			if ( $address_limit > 0 ) {
-				$state = get_transient( 'adc_woo_ord_addr_' . md5( $address_key ) );
-				$count = ADC_Security_Woo_Rules::window_count( $state, $now, $window );
+			$limit = (int) $this->option( $spec['option'], $spec['default'] );
+			if ( $limit <= 0 ) {
+				continue;
+			}
 
-				if ( ADC_Security_Woo_Rules::is_over_limit( $count, $address_limit ) ) {
-					return array(
-						'code'    => 'order_limit_address',
-						'count'   => $count,
-						'limit'   => $address_limit,
-						'context' => array( 'distinct' => ADC_Security_Woo_Rules::window_distinct( $state ) ),
-					);
-				}
+			$state = get_transient( $keys[ $field ] );
+			$count = ADC_Security_Woo_Rules::window_count( $state, $now, $window );
+
+			if ( ADC_Security_Woo_Rules::is_over_limit( $count, $limit ) ) {
+				return array(
+					'code'    => $spec['code'],
+					'count'   => $count,
+					'limit'   => $limit,
+					'context' => array( 'distinct' => ADC_Security_Woo_Rules::window_distinct( $state ) ),
+				);
 			}
 		}
 
@@ -1321,7 +1410,7 @@ class ADC_Security_Woocommerce {
 
 		$window = $this->order_window_seconds();
 
-		$count = ADC_Security_Woo_Rules::window_count( get_transient( 'adc_woo_fail_ip_' . md5( $ip ) ), $now, $window );
+		$count = ADC_Security_Woo_Rules::window_count( get_transient( $this->ip_counter_key( 'adc_woo_fail_ip_', $ip ) ), $now, $window );
 
 		if ( ADC_Security_Woo_Rules::is_over_limit( $count, $limit ) ) {
 			return array(
@@ -1331,10 +1420,10 @@ class ADC_Security_Woocommerce {
 			);
 		}
 
-		$email = $this->identity_value( $identity, 'email' );
+		$email_key = $this->email_counter_key( 'adc_woo_fail_mail_', $this->identity_value( $identity, 'email' ) );
 
-		if ( '' !== $email ) {
-			$count = ADC_Security_Woo_Rules::window_count( get_transient( 'adc_woo_fail_mail_' . md5( strtolower( trim( $email ) ) ) ), $now, $window );
+		if ( '' !== $email_key ) {
+			$count = ADC_Security_Woo_Rules::window_count( get_transient( $email_key ), $now, $window );
 
 			if ( ADC_Security_Woo_Rules::is_over_limit( $count, $limit ) ) {
 				return array(
@@ -1349,28 +1438,64 @@ class ADC_Security_Woocommerce {
 	}
 
 	/**
-	 * Bump the phone and address velocity counters for a completed order.
+	 * Resolve the counter bucket identifier for an IP (IPv4 as-is, IPv6 /64 prefix).
 	 *
-	 * @param array  $identity Identity keys: email, phone, address, postcode.
-	 * @param float  $now      Current timestamp.
-	 * @param int    $window   Window length in seconds.
-	 * @param string $email    Billing email, tracked as the identity of the order.
+	 * @param string $ip Client IP address.
+	 * @return string
 	 */
-	private function bump_identity_counters( array $identity, $now, $window, $email ) {
-		$phone_key = ADC_Security_Woo_Rules::normalize_phone( $this->identity_value( $identity, 'phone' ) );
-
-		if ( '' !== $phone_key ) {
-			$this->bump_counter( 'adc_woo_ord_phone_' . md5( $phone_key ), $now, $window, $email );
+	private function ip_bucket_id( $ip ) {
+		if ( class_exists( 'ADC_Security_Ip' ) && method_exists( 'ADC_Security_Ip', 'bucket_id' ) ) {
+			$bucket = ADC_Security_Ip::bucket_id( $ip );
+			if ( '' !== $bucket ) {
+				return $bucket;
+			}
 		}
 
+		return $ip;
+	}
+
+	/**
+	 * Build a per-IP transient key using the IPv4 address or IPv6 /64 bucket.
+	 *
+	 * @param string $prefix Transient key prefix.
+	 * @param string $ip     Client IP address.
+	 * @return string
+	 */
+	private function ip_counter_key( $prefix, $ip ) {
+		return $prefix . md5( $this->ip_bucket_id( $ip ) );
+	}
+
+	/**
+	 * Build a per-email transient key, or '' when the email is empty.
+	 *
+	 * @param string $prefix Transient key prefix.
+	 * @param string $email  Email address.
+	 * @return string
+	 */
+	private function email_counter_key( $prefix, $email ) {
+		$normalized = ADC_Security_Woo_Rules::normalize_email( $email );
+
+		return '' !== $normalized ? $prefix . md5( $normalized ) : '';
+	}
+
+	/**
+	 * Build the order-velocity transient keys for an identity array.
+	 *
+	 * @param array $identity Identity keys: email, phone, address, postcode.
+	 * @return array<string,string>
+	 */
+	private function identity_order_keys( array $identity ) {
+		$phone_key   = ADC_Security_Woo_Rules::normalize_phone( $this->identity_value( $identity, 'phone' ) );
 		$address_key = ADC_Security_Woo_Rules::normalize_address(
 			$this->identity_value( $identity, 'address' ),
 			$this->identity_value( $identity, 'postcode' )
 		);
 
-		if ( '' !== $address_key ) {
-			$this->bump_counter( 'adc_woo_ord_addr_' . md5( $address_key ), $now, $window, $email );
-		}
+		return array(
+			'email'   => $this->email_counter_key( 'adc_woo_ord_mail_', $this->identity_value( $identity, 'email' ) ),
+			'phone'   => '' !== $phone_key ? 'adc_woo_ord_phone_' . md5( $phone_key ) : '',
+			'address' => '' !== $address_key ? 'adc_woo_ord_addr_' . md5( $address_key ) : '',
+		);
 	}
 
 	/**
@@ -1388,7 +1513,7 @@ class ADC_Security_Woocommerce {
 		}
 
 		$ip      = ADC_Security_Ip::get_client_ip();
-		$attempt = $this->consume_attempt( 'adc_woo_cart_' . md5( $ip ), microtime( true ), self::CHECKOUT_WINDOW, $limit );
+		$attempt = $this->consume_attempt( $this->ip_counter_key( 'adc_woo_cart_', $ip ), microtime( true ), self::CHECKOUT_WINDOW, $limit );
 
 		if ( ! $attempt['exceeded'] ) {
 			return null;

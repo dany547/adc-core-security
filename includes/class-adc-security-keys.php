@@ -2,10 +2,9 @@
 /**
  * Security key (salt) regeneration for wp-config.php.
  *
- * Fetches fresh values from the official WordPress.org secret-key API and
- * replaces the existing AUTH_KEY/SALT defines in place. Never accepts
- * administrator-provided key values and never inserts new defines into an
- * unrecognized wp-config.php structure.
+ * Generates fresh values locally and replaces the existing key/salt defines
+ * in place. Never accepts administrator-provided key values or inserts new
+ * defines into an unrecognized wp-config.php structure.
  *
  * @package ADCSecurity
  */
@@ -16,7 +15,6 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class ADC_Security_Keys {
 
-	const SALT_API_URL  = 'https://api.wordpress.org/secret-key/1.1/salt/';
 	const MAX_FILE_SIZE = 1048576;
 	const BACKUP_OPTION = 'adc_security_keys_backup';
 
@@ -95,7 +93,7 @@ class ADC_Security_Keys {
 	}
 
 	/**
-	 * Fetch new keys from the WordPress.org API and apply them in place.
+	 * Generate new keys locally and apply them in place.
 	 *
 	 * @return true|WP_Error
 	 */
@@ -109,18 +107,20 @@ class ADC_Security_Keys {
 			return new WP_Error( 'adc_keys_not_writable', 'wp-config.php is not writable.' );
 		}
 
-		$new_lines = $this->fetch_new_key_lines();
-		if ( is_wp_error( $new_lines ) ) {
-			return $new_lines;
-		}
-
 		$contents = $this->read_file( $path );
 		if ( is_wp_error( $contents ) ) {
 			return $contents;
 		}
 
-		$updated = $contents;
-		foreach ( $new_lines as $key_name => $new_line ) {
+		$updated    = $contents;
+		$new_values = array();
+		foreach ( self::get_key_names() as $key_name ) {
+			$value = wp_generate_password( 64, true, true );
+			if ( ! is_string( $value ) || 64 !== strlen( $value ) || strpbrk( $value, "'\"\\\r\n\0" ) || in_array( $value, $new_values, true ) ) {
+				return new WP_Error( 'adc_keys_generation_failed', 'WordPress did not generate distinct, safe security keys. No changes were made.' );
+			}
+			$new_values[ $key_name ] = $value;
+			$new_line                = "define( '$key_name', '$value' );";
 			// Anchored to (optional leading whitespace +) "define(" so commented-out
 			// lines such as "// define('AUTH_KEY', ...)" are never matched.
 			$pattern = '/^[ \t]*define\(\s*[\'"]' . preg_quote( $key_name, '/' ) . '[\'"]\s*,.*\);.*$/m';
@@ -144,6 +144,18 @@ class ADC_Security_Keys {
 			return new WP_Error( 'adc_keys_no_change', 'No key definitions were changed.' );
 		}
 
+		$prepared = ADC_Security_2fa::prepare_salt_rotation( $new_values );
+		if ( is_wp_error( $prepared ) ) {
+			return $prepared;
+		}
+
+		$result = $this->write_file( $path, $updated );
+		if ( is_wp_error( $result ) ) {
+			return $result;
+		}
+
+		$result = ADC_Security_2fa::apply_salt_rotation( $prepared );
+
 		// Only keep the true pre-regeneration backup; a later regenerate() must
 		// not overwrite it with an already-rotated set of keys, or "Restore"
 		// would silently stop being able to recover the original values.
@@ -162,12 +174,7 @@ class ADC_Security_Keys {
 			);
 		}
 
-		$result = $this->write_file( $path, $updated );
-		if ( is_wp_error( $result ) ) {
-			return $result;
-		}
-
-		return true;
+		return $result;
 	}
 
 	/**
@@ -181,8 +188,8 @@ class ADC_Security_Keys {
 			return $path;
 		}
 
-		$backup = self::scrub_legacy_backup();
-		if ( ! is_array( $backup ) || empty( $backup['lines'] ) || ! isset( $backup['path'] ) || $backup['path'] !== $path ) {
+		$backup = self::scrub_legacy_backup( false );
+		if ( empty( $backup['lines'] ) || ! isset( $backup['path'] ) || $backup['path'] !== $path ) {
 			return new WP_Error( 'adc_keys_no_backup', 'No matching security key backup is available.' );
 		}
 
@@ -191,8 +198,10 @@ class ADC_Security_Keys {
 			return $contents;
 		}
 
-		$restored = $contents;
+		$restored   = $contents;
+		$new_values = array();
 		foreach ( $backup['lines'] as $key_name => $line ) {
+			$new_values[ $key_name ] = self::parse_key_value( $key_name, $line );
 			$pattern = '/^[ \t]*define\(\s*[\'"]' . preg_quote( $key_name, '/' ) . '[\'"]\s*,.*\);.*$/m';
 			if ( ! preg_match( $pattern, $restored ) ) {
 				return new WP_Error( 'adc_keys_definition_not_found', sprintf( 'The %s definition could not be found in wp-config.php. No changes were made.', $key_name ) );
@@ -207,7 +216,17 @@ class ADC_Security_Keys {
 			);
 		}
 
+		$prepared = ADC_Security_2fa::prepare_salt_rotation( $new_values );
+		if ( is_wp_error( $prepared ) ) {
+			return $prepared;
+		}
+
 		$result = $this->write_file( $path, $restored );
+		if ( is_wp_error( $result ) ) {
+			return $result;
+		}
+
+		$result = ADC_Security_2fa::apply_salt_rotation( $prepared );
 		if ( is_wp_error( $result ) ) {
 			return $result;
 		}
@@ -237,9 +256,10 @@ class ADC_Security_Keys {
 	 * Convert a pre-1.12.1 backup (which stored the whole wp-config.php, including
 	 * database credentials) to the lines-only format and drop the full copy.
 	 *
-	 * @return array The stored backup, or an empty array.
+	 * @param bool $persist Whether to update the stored backup immediately.
+	 * @return array The normalized backup, or an empty array.
 	 */
-	public static function scrub_legacy_backup() {
+	public static function scrub_legacy_backup( $persist = true ) {
 		$backup = get_option( self::BACKUP_OPTION, array() );
 		if ( ! is_array( $backup ) ) {
 			return array();
@@ -249,60 +269,34 @@ class ADC_Security_Keys {
 			$backup['lines'] = self::extract_key_lines( (string) $backup['content'] );
 			unset( $backup['content'] );
 			if ( empty( $backup['lines'] ) ) {
-				delete_option( self::BACKUP_OPTION );
+				if ( $persist ) {
+					delete_option( self::BACKUP_OPTION );
+				}
 				return array();
 			}
-			update_option( self::BACKUP_OPTION, $backup, false );
+			if ( $persist ) {
+				update_option( self::BACKUP_OPTION, $backup, false );
+			}
 		}
 
 		return $backup;
 	}
 
 	/**
-	 * Fetch and validate new key definitions from the official salt API.
+	 * Parse a literal backup value without executing the definition.
 	 *
-	 * @return array<string,string>|WP_Error
+	 * @param string $name Expected constant name.
+	 * @param string $line Definition as stored in the backup.
+	 * @return string|null Null for non-literals or unsupported syntax.
 	 */
-	private function fetch_new_key_lines() {
-		$response = wp_remote_get(
-			self::SALT_API_URL,
-			array(
-				'timeout' => 15,
-			)
-		);
-
-		if ( is_wp_error( $response ) ) {
-			return new WP_Error( 'adc_keys_fetch_failed', 'The WordPress.org secret-key service could not be reached.' );
+	private static function parse_key_value( $name, $line ) {
+		$pattern = <<<'REGEX'
+~^\s*define\(\s*(['"])%s\1\s*,\s*(?:'((?:[^'\\]|\\.)*)'|"([^"\\$]*)")\s*\)\s*;\s*(?://.*|\#.*)?$~D
+REGEX;
+		if ( ! preg_match( sprintf( $pattern, preg_quote( $name, '~' ) ), $line, $match, PREG_UNMATCHED_AS_NULL ) ) {
+			return null;
 		}
-
-		if ( 200 !== (int) wp_remote_retrieve_response_code( $response ) ) {
-			return new WP_Error( 'adc_keys_fetch_failed', 'The WordPress.org secret-key service returned an unexpected response.' );
-		}
-
-		$body = wp_remote_retrieve_body( $response );
-		$key_names = self::get_key_names();
-		$found = array();
-
-		foreach ( explode( "\n", $body ) as $line ) {
-			$line = trim( $line );
-			if ( '' === $line || 0 !== strpos( $line, 'define(' ) ) {
-				continue;
-			}
-			foreach ( $key_names as $key_name ) {
-				if ( isset( $found[ $key_name ] ) ) {
-					continue;
-				}
-				if ( preg_match( '/^define\(\s*[\'"]' . preg_quote( $key_name, '/' ) . '[\'"]\s*,.*\);\s*$/', $line ) ) {
-					$found[ $key_name ] = $line;
-				}
-			}
-		}
-
-		if ( count( $found ) !== count( $key_names ) ) {
-			return new WP_Error( 'adc_keys_incomplete_response', 'The secret-key service response did not contain all expected keys.' );
-		}
-
-		return $found;
+		return null === $match[2] ? $match[3] : strtr( $match[2], array( "\\'" => "'", '\\\\' => '\\' ) );
 	}
 
 	/**
@@ -346,27 +340,48 @@ class ADC_Security_Keys {
 			return new WP_Error( 'adc_keys_symlink', 'wp-config.php is a symlink and will not be modified.' );
 		}
 
-		$temp_path = tempnam( $directory, '.adc-security-keys-' );
-		if ( false === $temp_path ) {
+		$temp_path = $directory . '/.adc-security-keys-' . bin2hex( random_bytes( 16 ) ) . '.php';
+		$old_umask = umask( 0077 );
+		try {
+			$handle = fopen( $temp_path, 'xb' );
+		} finally {
+			umask( $old_umask );
+		}
+		if ( false === $handle ) {
 			return new WP_Error( 'adc_keys_temp_failed', 'A temporary wp-config.php file could not be created.' );
 		}
 
-		$bytes = file_put_contents( $temp_path, $contents, LOCK_EX );
-		if ( false === $bytes || $bytes !== strlen( $contents ) ) {
-			unlink( $temp_path );
-			return new WP_Error( 'adc_keys_write_failed', 'The temporary wp-config.php file could not be written completely.' );
+		$renamed = false;
+		try {
+			// Confirm private permissions before putting any credentials on disk.
+			if ( ! chmod( $temp_path, 0600 ) ) {
+				fclose( $handle );
+				return new WP_Error( 'adc_keys_temp_failed', 'The temporary wp-config.php file could not be made private.' );
+			}
+			$bytes  = fwrite( $handle, $contents );
+			$closed = fclose( $handle );
+			if ( strlen( $contents ) !== $bytes || ! $closed ) {
+				return new WP_Error( 'adc_keys_write_failed', 'The temporary wp-config.php file could not be written completely.' );
+			}
+
+			$permissions = fileperms( $path );
+			if ( false === $permissions || ! chmod( $temp_path, $permissions & 0777 ) ) {
+				return new WP_Error( 'adc_keys_permissions_failed', 'The temporary wp-config.php file permissions could not be set.' );
+			}
+
+			$renamed = rename( $temp_path, $path );
+			if ( ! $renamed ) {
+				return new WP_Error( 'adc_keys_rename_failed', 'The updated wp-config.php file could not replace the existing file.' );
+			}
+		} finally {
+			if ( ! $renamed ) {
+				unlink( $temp_path );
+			}
 		}
 
-		$permissions = fileperms( $path );
-		if ( false !== $permissions ) {
-			chmod( $temp_path, $permissions & 0777 );
+		if ( function_exists( 'opcache_invalidate' ) ) {
+			opcache_invalidate( $path, true );
 		}
-
-		if ( ! rename( $temp_path, $path ) ) {
-			unlink( $temp_path );
-			return new WP_Error( 'adc_keys_rename_failed', 'The updated wp-config.php file could not replace the existing file.' );
-		}
-
 		return true;
 	}
 }

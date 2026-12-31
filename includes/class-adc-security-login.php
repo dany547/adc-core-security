@@ -19,10 +19,18 @@ class ADC_Security_Login {
 	private $options;
 
 	/**
+	 * Whether the current request matched the configured custom login path.
+	 *
+	 * @var bool
+	 */
+	private $is_custom_login_request = false;
+
+	/**
 	 * Constructor.
 	 */
 	public function __construct() {
-		$this->options = get_option( 'adc_security_options' );
+		$options       = get_option( 'adc_security_options', array() );
+		$this->options = is_array( $options ) ? $options : array();
 
 		if ( ! empty( $this->options['custom_login_slug'] ) ) {
 			$this->init_custom_login();
@@ -34,20 +42,6 @@ class ADC_Security_Login {
 
 		$this->init_login_success_notification();
 		$this->init_ip_access_control();
-	}
-
-	// -------------------------------------------------------------------------
-	// IP helpers (thin wrappers; the implementation lives in ADC_Security_Ip)
-	// -------------------------------------------------------------------------
-
-	/**
-	 * Validate and canonise a single IP or CIDR rule.
-	 *
-	 * @param string $rule Raw rule string.
-	 * @return string|false Normalised rule or false on failure.
-	 */
-	public function normalize_ip_rule( $rule ) {
-		return ADC_Security_Ip::normalize_rule( $rule );
 	}
 
 	// -------------------------------------------------------------------------
@@ -70,15 +64,6 @@ class ADC_Security_Login {
 		}
 
 		if ( wp_doing_cron() ) {
-			return;
-		}
-
-		if ( defined( 'DOING_AJAX' ) && DOING_AJAX ) {
-			// Allow AJAX to proceed; wp-admin checks will gate access.
-		}
-
-		// WordPress automatic update endpoint from CLI context.
-		if ( defined( 'DOING_UPGRADE' ) && DOING_UPGRADE && ! empty( $_GET['step'] ) ) {
 			return;
 		}
 
@@ -139,7 +124,7 @@ class ADC_Security_Login {
 			return;
 		}
 
-		if ( ! is_a( $user, 'WP_User' ) || ! is_user_logged_in() ) {
+		if ( ! is_a( $user, 'WP_User' ) ) {
 			return;
 		}
 
@@ -168,9 +153,13 @@ class ADC_Security_Login {
 
 		$result = wp_mail( get_option( 'admin_email' ), $subject, $message );
 
-		if ( ! $result && class_exists( 'ADC_Security_Logger' ) ) {
-			$logger = new ADC_Security_Logger();
-			$logger->log( 'Failed to send admin login notification email for user: ' . $user_login, 'ERROR' );
+		if ( ! $result ) {
+			$logger = ( function_exists( 'adc_security' ) && isset( adc_security()->logger ) )
+				? adc_security()->logger
+				: ( class_exists( 'ADC_Security_Logger' ) ? new ADC_Security_Logger() : null );
+			if ( $logger ) {
+				$logger->log( 'Failed to send admin login notification email for user: ' . $user_login, 'ERROR' );
+			}
 		}
 	}
 
@@ -182,8 +171,8 @@ class ADC_Security_Login {
 	 * Init Custom Login URL
 	 */
 	private function init_custom_login() {
-		add_action( 'init', array( $this, 'add_login_rewrite_rule' ) );
-		add_filter( 'query_vars', array( $this, 'add_login_query_var' ) );
+		remove_action( 'template_redirect', 'wp_redirect_admin_locations', 1000 );
+
 		add_action( 'template_redirect', array( $this, 'handle_custom_login' ), 1 );
 
 		add_filter( 'site_url', array( $this, 'filter_site_url' ), 10, 4 );
@@ -197,33 +186,70 @@ class ADC_Security_Login {
 	}
 
 	/**
-	 * Fallback to detect custom login slug if rewrite rules fail.
+	 * Determine whether the current request targets a WordPress login endpoint
+	 * (wp-login.php by $pagenow or decoded path, or the configured custom login slug).
+	 *
+	 * @return bool
+	 */
+	public static function is_login_request(): bool {
+		$pagenow = isset( $GLOBALS['pagenow'] ) ? strtolower( (string) $GLOBALS['pagenow'] ) : '';
+		if ( 'wp-login.php' === $pagenow ) {
+			return true;
+		}
+
+		$raw_uri = isset( $_SERVER['REQUEST_URI'] ) ? (string) wp_unslash( $_SERVER['REQUEST_URI'] ) : '';
+		$decoded = rawurldecode( explode( '?', $raw_uri, 2 )[0] );
+		if ( 1 === preg_match( '#(?:^|/)wp-login\.php$#i', $decoded ) ) {
+			return true;
+		}
+
+		$options = get_option( 'adc_security_options', array() );
+
+		return self::matches_custom_login_path( $options );
+	}
+
+	/**
+	 * Whether the decoded request path (home path stripped, query removed, slashes trimmed)
+	 * equals the configured custom login slug.
+	 *
+	 * @param mixed $options Plugin options array.
+	 * @return bool
+	 */
+	private static function matches_custom_login_path( $options ) {
+		$slug = ( is_array( $options ) && ! empty( $options['custom_login_slug'] ) )
+			? trim( (string) $options['custom_login_slug'], '/' )
+			: '';
+		if ( '' === $slug ) {
+			return false;
+		}
+
+		$raw_uri = isset( $_SERVER['REQUEST_URI'] ) ? (string) wp_unslash( $_SERVER['REQUEST_URI'] ) : '';
+		$path    = rawurldecode( explode( '?', $raw_uri, 2 )[0] );
+		$path    = trim( $path, '/' );
+
+		$home_path = parse_url( home_url(), PHP_URL_PATH );
+		$home_path = is_string( $home_path ) ? trim( rawurldecode( $home_path ), '/' ) : '';
+
+		if ( '' !== $home_path ) {
+			if ( $path === $home_path ) {
+				$path = '';
+			} elseif ( 0 === strpos( $path, $home_path . '/' ) ) {
+				$path = trim( substr( $path, strlen( $home_path ) + 1 ), '/' );
+			} else {
+				return false;
+			}
+		}
+
+		return $path === $slug;
+	}
+
+	/**
+	 * Detect custom login slug by request path only (no public query var or rewrite rule).
 	 *
 	 * @param WP $wp Current WordPress environment instance.
 	 */
 	public function check_custom_login_request( $wp ) {
-		if ( isset( $wp->query_vars['adc_login'] ) ) {
-			return;
-		}
-
-		$slug = isset( $this->options['custom_login_slug'] ) ? $this->options['custom_login_slug'] : '';
-		if ( empty( $slug ) ) {
-			return;
-		}
-
-		$request_uri = isset( $_SERVER['REQUEST_URI'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : '/';
-		$home_path   = parse_url( home_url(), PHP_URL_PATH );
-
-		if ( $home_path && '/' !== $home_path ) {
-			$request_uri = preg_replace( '#^' . preg_quote( $home_path, '#' ) . '#', '', $request_uri );
-		}
-
-		$request_path = strtok( $request_uri, '?' );
-		$request_path = trim( $request_path, '/' );
-
-		if ( $request_path === $slug ) {
-			$wp->query_vars['adc_login'] = 1;
-		}
+		$this->is_custom_login_request = self::matches_custom_login_path( $this->options );
 	}
 
 	/**
@@ -236,33 +262,35 @@ class ADC_Security_Login {
 		}
 	}
 
-	public function add_login_rewrite_rule() {
-		$slug = $this->options['custom_login_slug'];
-		add_rewrite_rule( '^' . $slug . '/?$', 'index.php?adc_login=1', 'top' );
-	}
-
-	public function add_login_query_var( $vars ) {
-		$vars[] = 'adc_login';
-		return $vars;
-	}
-
 	/**
 	 * Handle the custom login request processing
 	 */
 	public function handle_custom_login() {
-		if ( get_query_var( 'adc_login' ) ) {
-			$file = ABSPATH . 'wp-login.php';
-			if ( file_exists( $file ) ) {
-				global $user_login, $user_identity, $error, $action;
+		if ( ! $this->is_custom_login_request ) {
+			return;
+		}
 
-				if ( ! isset( $user_login ) ) $user_login = '';
-				if ( ! isset( $error ) ) $error = '';
+		$file = ABSPATH . 'wp-login.php';
+		if ( file_exists( $file ) ) {
+			global $error, $interim_login, $action, $user_login, $user_identity, $errors, $redirect_to, $user, $pagenow, $wp_error, $http_post, $customize_login, $requested_redirect_to, $reauth, $rememberme;
 
-				status_header( 200 );
+			$pagenow = 'wp-login.php';
 
-				include $file;
-				exit;
+			if ( ! isset( $user_login ) ) {
+				$user_login = '';
 			}
+			if ( ! isset( $error ) ) {
+				$error = '';
+			}
+
+			if ( isset( $GLOBALS['wp_query'] ) && is_object( $GLOBALS['wp_query'] ) ) {
+				$GLOBALS['wp_query']->is_404 = false;
+			}
+
+			status_header( 200 );
+
+			include $file;
+			exit;
 		}
 	}
 
@@ -275,49 +303,76 @@ class ADC_Security_Login {
 	}
 
 	private function replace_login_url( $url, $scheme = null ) {
-		if ( empty( $this->options['custom_login_slug'] ) ) {
+		if ( empty( $this->options['custom_login_slug'] ) || ! is_string( $url ) ) {
 			return $url;
 		}
 
-		if ( strpos( $url, 'wp-login.php' ) !== false && ! empty( $this->options['custom_login_slug'] ) ) {
-			$slug       = $this->options['custom_login_slug'];
-			$parsed_url = parse_url( $url );
-			$query      = isset( $parsed_url['query'] ) ? '?' . $parsed_url['query'] : '';
+		$parsed_url = parse_url( $url );
+		$url_path   = ( is_array( $parsed_url ) && isset( $parsed_url['path'] ) ) ? $parsed_url['path'] : '';
 
-			$new_url = home_url( '/' . $slug . '/' . $query, $scheme );
-			return $new_url;
+		if ( 1 === preg_match( '#(?:^|/)wp-login\.php$#i', $url_path ) ) {
+			$slug  = $this->options['custom_login_slug'];
+			$query = isset( $parsed_url['query'] ) ? '?' . $parsed_url['query'] : '';
+
+			return home_url( '/' . $slug . '/' . $query, $scheme );
 		}
+
 		return $url;
 	}
 
 	public function block_wp_login() {
 		// The custom login flow never requests wp-login.php directly -- it is
-		// served via the rewritten slug URL (see handle_custom_login()), and all
+		// served via the custom slug URL (see handle_custom_login()), and all
 		// WordPress-generated links to wp-login.php are already rewritten to
 		// that slug by filter_site_url()/filter_wp_redirect(). A direct request
 		// for wp-login.php is therefore never legitimate once a custom slug is
 		// configured, so no request parameter may bypass this block.
-		$request_uri = isset( $_SERVER['REQUEST_URI'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : '';
-		if ( strpos( $request_uri, 'wp-login.php' ) !== false ) {
-			if ( defined( 'DOING_AJAX' ) || ( defined( 'XMLRPC_REQUEST' ) && XMLRPC_REQUEST ) ) {
-				return;
-			}
+		if ( ( defined( 'DOING_AJAX' ) && DOING_AJAX ) || ( defined( 'XMLRPC_REQUEST' ) && XMLRPC_REQUEST ) ) {
+			return;
+		}
 
+		$pagenow     = isset( $GLOBALS['pagenow'] ) ? strtolower( (string) $GLOBALS['pagenow'] ) : '';
+		$request_uri = isset( $_SERVER['REQUEST_URI'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : '';
+		$raw_path    = isset( $_SERVER['REQUEST_URI'] ) ? explode( '?', (string) wp_unslash( $_SERVER['REQUEST_URI'] ), 2 )[0] : '';
+		$decoded     = rawurldecode( $raw_path );
+
+		$is_wp_login = ( 'wp-login.php' === $pagenow )
+			|| ( false !== strpos( $request_uri, 'wp-login.php' ) )
+			|| ( 1 === preg_match( '#(?:^|/)wp-login\.php$#i', $decoded ) );
+
+		// On single site, wp-signup.php redirects to wp_registration_url(), leaking the custom slug.
+		$is_single_site_signup = ! is_multisite() && (
+			'wp-signup.php' === $pagenow
+			|| 1 === preg_match( '#(?:^|/)wp-signup\.php$#i', $decoded )
+		);
+
+		if ( $is_wp_login || $is_single_site_signup ) {
 			wp_safe_redirect( home_url() );
 			exit;
 		}
 	}
 
 	public function block_wp_admin() {
-		if ( is_admin() && ! is_user_logged_in() && ! defined( 'DOING_AJAX' ) ) {
-			$request_uri = isset( $_SERVER['REQUEST_URI'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : '';
-			if ( strpos( $request_uri, 'admin-post.php' ) !== false ) {
-				return;
-			}
-
-			wp_safe_redirect( home_url() );
-			exit;
+		if ( ! is_admin() || is_user_logged_in() || ( defined( 'DOING_AJAX' ) && DOING_AJAX ) ) {
+			return;
 		}
+
+		$script = '';
+		if ( ! empty( $GLOBALS['pagenow'] ) ) {
+			$script = strtolower( (string) $GLOBALS['pagenow'] );
+		} elseif ( ! empty( $_SERVER['SCRIPT_NAME'] ) ) {
+			$script = strtolower( basename( (string) $_SERVER['SCRIPT_NAME'] ) );
+		} elseif ( ! empty( $_SERVER['REQUEST_URI'] ) ) {
+			$path   = explode( '?', (string) wp_unslash( $_SERVER['REQUEST_URI'] ), 2 )[0];
+			$script = strtolower( basename( rawurldecode( $path ) ) );
+		}
+
+		if ( 'admin-post.php' === $script ) {
+			return;
+		}
+
+		wp_safe_redirect( home_url() );
+		exit;
 	}
 
 	// -------------------------------------------------------------------------
@@ -328,11 +383,48 @@ class ADC_Security_Login {
 	 * Init Brute Force Protection
 	 */
 	private function init_brute_force_protection() {
-		add_action( 'wp_login_failed', array( $this, 'handle_failed_login' ) );
+		add_action( 'wp_login_failed', array( $this, 'handle_failed_login' ), 10, 2 );
+		add_action( 'application_password_failed_authentication', array( $this, 'handle_failed_application_password' ) );
 		add_filter( 'authenticate', array( $this, 'check_login_attempts' ), 30, 3 );
+		add_filter( 'wp_is_application_passwords_available', array( $this, 'filter_application_passwords_available' ) );
 	}
 
-	public function handle_failed_login( $username ) {
+	/**
+	 * Resolve the lockout bucket identifier for an IP (IPv4 as-is, IPv6 /64 prefix).
+	 *
+	 * @param string $ip Client IP address.
+	 * @return string
+	 */
+	private static function ip_bucket_id( $ip ) {
+		if ( class_exists( 'ADC_Security_Ip' ) && method_exists( 'ADC_Security_Ip', 'bucket_id' ) ) {
+			$bucket = ADC_Security_Ip::bucket_id( $ip );
+			if ( '' !== $bucket ) {
+				return $bucket;
+			}
+		}
+
+		return $ip;
+	}
+
+	/**
+	 * Check whether the given IP (or its IPv6 /64 bucket) is currently locked out.
+	 *
+	 * @param string $ip Client IP address.
+	 * @return bool
+	 */
+	private function is_ip_locked_out( $ip ) {
+		$attempts     = (int) get_transient( 'adc_bf_' . md5( self::ip_bucket_id( $ip ) ) );
+		$max_attempts = ! empty( $this->options['bf_max_attempts'] ) ? (int) $this->options['bf_max_attempts'] : 5;
+
+		return $attempts >= $max_attempts;
+	}
+
+	/**
+	 * Record a failed authentication attempt for the current IP.
+	 *
+	 * @param string $username Attempted username.
+	 */
+	private function record_failed_attempt( $username ) {
 		$ip = ADC_Security_Ip::get_client_ip();
 		if ( '' === $ip ) {
 			return;
@@ -342,24 +434,28 @@ class ADC_Security_Login {
 			return;
 		}
 
-		$transient_name = 'adc_bf_' . md5( $ip );
-		$attempts       = get_transient( $transient_name );
-
-		if ( ! $attempts ) {
-			$attempts = 0;
-		}
-		$attempts++;
-
-		$max_attempts    = ! empty( $this->options['bf_max_attempts'] ) ? (int) $this->options['bf_max_attempts'] : 5;
+		$bucket_id        = self::ip_bucket_id( $ip );
+		$transient_name   = 'adc_bf_' . md5( $bucket_id );
+		$attempts         = (int) get_transient( $transient_name );
+		$max_attempts     = ! empty( $this->options['bf_max_attempts'] ) ? (int) $this->options['bf_max_attempts'] : 5;
 		$lockout_duration = ! empty( $this->options['bf_lockout_duration'] ) ? (int) $this->options['bf_lockout_duration'] : 60;
-		$expiration      = $lockout_duration * MINUTE_IN_SECONDS;
+
+		if ( $attempts >= $max_attempts ) {
+			return;
+		}
+
+		$attempts++;
+		$expiration = $lockout_duration * MINUTE_IN_SECONDS;
 
 		set_transient( $transient_name, $attempts, $expiration );
 
 		if ( $attempts === $max_attempts ) {
-			$locked_ips          = get_option( 'adc_locked_ips', array() );
-			$locked_ips[ $ip ]   = time() + $expiration;
-			update_option( 'adc_locked_ips', $locked_ips );
+			$locked_ips = get_option( 'adc_locked_ips', array() );
+			if ( ! is_array( $locked_ips ) ) {
+				$locked_ips = array();
+			}
+			$locked_ips[ $bucket_id ] = time() + $expiration;
+			update_option( 'adc_locked_ips', $locked_ips, false );
 
 			/**
 			 * Fires when an IP address is locked out after too many failed logins.
@@ -386,6 +482,34 @@ class ADC_Security_Login {
 		}
 	}
 
+	public function handle_failed_login( $username, $error = null ) {
+		if ( is_wp_error( $error ) && 'too_many_attempts' === $error->get_error_code() ) {
+			return;
+		}
+
+		$this->record_failed_attempt( $username );
+	}
+
+	/**
+	 * Count failed REST / API application password authentications, skipping
+	 * calls already inside the authenticate filter (e.g. XML-RPC) to avoid
+	 * counting the same attempt twice.
+	 *
+	 * @param WP_Error|null $error Authentication failure error.
+	 */
+	public function handle_failed_application_password( $error = null ) {
+		if ( function_exists( 'doing_filter' ) && doing_filter( 'authenticate' ) ) {
+			return;
+		}
+
+		if ( is_wp_error( $error ) && 'application_passwords_disabled' === $error->get_error_code() ) {
+			return;
+		}
+
+		$username = isset( $_SERVER['PHP_AUTH_USER'] ) ? sanitize_text_field( wp_unslash( $_SERVER['PHP_AUTH_USER'] ) ) : '';
+		$this->record_failed_attempt( $username );
+	}
+
 	public function check_login_attempts( $user, $username, $password ) {
 		$ip = ADC_Security_Ip::get_client_ip();
 		if ( '' === $ip ) {
@@ -396,12 +520,8 @@ class ADC_Security_Login {
 			return $user;
 		}
 
-		$transient_name    = 'adc_bf_' . md5( $ip );
-		$attempts          = get_transient( $transient_name );
-		$max_attempts      = ! empty( $this->options['bf_max_attempts'] ) ? (int) $this->options['bf_max_attempts'] : 5;
-		$lockout_duration  = ! empty( $this->options['bf_lockout_duration'] ) ? (int) $this->options['bf_lockout_duration'] : 60;
-
-		if ( $attempts && $attempts >= $max_attempts ) {
+		if ( $this->is_ip_locked_out( $ip ) ) {
+			$lockout_duration = ! empty( $this->options['bf_lockout_duration'] ) ? (int) $this->options['bf_lockout_duration'] : 60;
 			return new WP_Error( 'too_many_attempts', sprintf( 'Too many failed login attempts. Please try again in %d minutes.', $lockout_duration ) );
 		}
 
@@ -409,18 +529,58 @@ class ADC_Security_Login {
 	}
 
 	/**
-	 * Unblock an IP address.
+	 * Disable application password authentication for the current request while
+	 * the client IP is locked out.
 	 *
-	 * @param string $ip IP Address.
+	 * @param bool $available Whether application passwords are available.
+	 * @return bool
+	 */
+	public function filter_application_passwords_available( $available ) {
+		if ( ! $available ) {
+			return false;
+		}
+
+		$ip = ADC_Security_Ip::get_client_ip();
+		if ( '' === $ip || $this->is_ip_allowlisted( $ip ) ) {
+			return $available;
+		}
+
+		if ( $this->is_ip_locked_out( $ip ) ) {
+			return false;
+		}
+
+		return $available;
+	}
+
+	/**
+	 * Unblock an IP address (clears both legacy per-IP and bucket-keyed forms).
+	 *
+	 * @param string $ip IP Address or bucket ID.
 	 */
 	public function unblock_ip( $ip ) {
-		$transient_name = 'adc_bf_' . md5( $ip );
-		delete_transient( $transient_name );
+		$bucket_id = self::ip_bucket_id( $ip );
+
+		delete_transient( 'adc_bf_' . md5( $ip ) );
+		if ( $bucket_id !== $ip ) {
+			delete_transient( 'adc_bf_' . md5( $bucket_id ) );
+		}
 
 		$locked_ips = get_option( 'adc_locked_ips', array() );
+		if ( ! is_array( $locked_ips ) ) {
+			return;
+		}
+
+		$changed = false;
 		if ( isset( $locked_ips[ $ip ] ) ) {
 			unset( $locked_ips[ $ip ] );
-			update_option( 'adc_locked_ips', $locked_ips );
+			$changed = true;
+		}
+		if ( $bucket_id !== $ip && isset( $locked_ips[ $bucket_id ] ) ) {
+			unset( $locked_ips[ $bucket_id ] );
+			$changed = true;
+		}
+		if ( $changed ) {
+			update_option( 'adc_locked_ips', $locked_ips, false );
 		}
 	}
 }

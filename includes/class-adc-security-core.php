@@ -143,42 +143,49 @@ class ADC_Security_Core {
 	public function __construct() {
 		$this->includes();
 		$this->init_hooks();
-        $this->check_version();
+		$this->check_version();
 		$this->instantiate();
 	}
 
-    /**
-     * Check for version updates and run cleanup/migration if needed.
-     */
-    private function check_version() {
-        ADC_Security_Install::maybe_install();
+	/**
+	 * Check for version updates and run cleanup/migration if needed.
+	 */
+	private function check_version() {
+		ADC_Security_Install::maybe_install();
 
-        $installed_version = get_option( 'adc_security_version' );
+		$installed_version = get_option( 'adc_security_version' );
 
-        if ( version_compare( $installed_version, ADC_SECURITY_VERSION, '<' ) ) {
-            $this->migrate_defaults();
+		if ( version_compare( (string) $installed_version, ADC_SECURITY_VERSION, '<' ) ) {
+			$this->migrate_defaults( $installed_version );
 
-            update_option( 'adc_security_version', ADC_SECURITY_VERSION );
-        }
-    }
+			update_option( 'adc_security_version', ADC_SECURITY_VERSION );
+		}
+	}
 
-    /**
-     * Fill missing option keys with safe defaults on upgrade.
-     *
-     * Only inserts keys that do not yet exist so manual overrides are preserved.
-     */
-    private function migrate_defaults() {
-        $options = get_option( 'adc_security_options', array() );
+	/**
+	 * Fill missing option keys with safe defaults on upgrade.
+	 *
+	 * Only inserts keys that do not yet exist so manual overrides are preserved.
+	 *
+	 * @param string|false $installed_version Previously stored plugin version.
+	 */
+	private function migrate_defaults( $installed_version = false ) {
+		$options = get_option( 'adc_security_options', array() );
+		if ( ! is_array( $options ) ) {
+			$options = array();
+		}
 
-        $defaults = array(
-            'login_success_notification'       => 1,
-            'ip_allowlist'                     => '',
-            'ip_denylist'                      => '',
-            'prevent_user_enumeration'         => 0,
-            'admin_session_expiration_enabled' => 0,
-			'admin_session_expiration_days'    => 7,
-			'htaccess_rules'                    => array(),
-			'csp_dynamic_scripts_compatibility' => 0,
+		$previous_version = false === $installed_version ? '0.0.0' : (string) $installed_version;
+
+		$defaults = array(
+			'login_success_notification'         => 1,
+			'ip_allowlist'                       => '',
+			'ip_denylist'                        => '',
+			'prevent_user_enumeration'           => 0,
+			'admin_session_expiration_enabled'   => 0,
+			'admin_session_expiration_days'      => 7,
+			'htaccess_rules'                     => array(),
+			'csp_dynamic_scripts_compatibility'  => 0,
 			'security_header_toggles'            => array_values( array_diff( array_keys( ADC_Security_Hardening::get_security_header_definitions() ), array( 'csp' ) ) ),
 			'disable_pingbacks'                  => 0,
 			'disable_script_concat'              => 0,
@@ -212,7 +219,6 @@ class ADC_Security_Core {
 			'vulnerability_feed_enabled'         => 0,
 			'csp_mode'                           => 'off',
 			'csp_report_only'                    => 0,
-			'csp_presets'                        => array(),
 			'csp_extra_sources'                  => array(),
 			'csp_removed_defaults'               => array(),
 			'referrer_policy_value'              => 'strict-origin-when-cross-origin',
@@ -221,31 +227,30 @@ class ADC_Security_Core {
 			'hsts_max_age'                       => 31536000,
 			'hsts_include_subdomains'            => 1,
 			'hsts_preload'                       => 0,
-        );
+		);
 
-        $changed = false;
-        foreach ( $defaults as $key => $value ) {
-            if ( ! array_key_exists( $key, $options ) ) {
-                $options[ $key ] = $value;
-                $changed = true;
-            }
-        }
+		$changed = false;
+		foreach ( $defaults as $key => $value ) {
+			if ( ! array_key_exists( $key, $options ) ) {
+				$options[ $key ] = $value;
+				$changed         = true;
+			}
+		}
 
 		// CSP is opt-in from 1.7.2 onward. Preserve all other header choices while
 		// removing the default CSP that 1.7.0/1.7.1 added automatically.
 		if (
-			version_compare( ADC_SECURITY_VERSION, '1.7.2', '>=' ) &&
-			version_compare( (string) get_option( 'adc_security_version', '0.0.0' ), '1.7.2', '<' ) &&
+			version_compare( $previous_version, '1.7.2', '<' ) &&
 			isset( $options['security_header_toggles'] ) && is_array( $options['security_header_toggles'] ) &&
 			in_array( 'csp', $options['security_header_toggles'], true )
 		) {
 			$options['security_header_toggles'] = array_values( array_diff( $options['security_header_toggles'], array( 'csp' ) ) );
-			$changed = true;
+			$changed                            = true;
 		}
 
 		// 1.12.1: older key backups stored the whole wp-config.php (DB credentials
 		// included) in wp_options. Reduce them to the key lines only.
-		if ( version_compare( (string) get_option( 'adc_security_version', '0.0.0' ), '1.12.1', '<' ) && class_exists( 'ADC_Security_Keys' ) ) {
+		if ( version_compare( $previous_version, '1.12.1', '<' ) ) {
 			ADC_Security_Keys::scrub_legacy_backup();
 		}
 
@@ -253,7 +258,7 @@ class ADC_Security_Core {
 		// a site that had CSP ticked keeps it (custom if it had text, otherwise standard);
 		// every other site stays off, even if old custom text exists. Only runs once,
 		// on the upgrade from a version older than 1.12.0.
-		if ( version_compare( (string) get_option( 'adc_security_version', '0.0.0' ), '1.12.0', '<' ) ) {
+		if ( version_compare( $previous_version, '1.12.0', '<' ) ) {
 			$had_csp = isset( $options['security_header_toggles'] ) && is_array( $options['security_header_toggles'] ) && in_array( 'csp', $options['security_header_toggles'], true );
 			$custom  = isset( $options['security_headers_csp'] ) && is_string( $options['security_headers_csp'] ) ? trim( $options['security_headers_csp'] ) : '';
 
@@ -265,71 +270,83 @@ class ADC_Security_Core {
 
 			if ( ! isset( $options['csp_mode'] ) || $options['csp_mode'] !== $mode ) {
 				$options['csp_mode'] = $mode;
-				$changed = true;
+				$changed             = true;
 			}
 		}
 
 		// 1.13.2: service presets are expanded once into csp_extra_sources, so the
 		// stored list is the single source of truth. The generated policy is unchanged.
-		if ( version_compare( (string) get_option( 'adc_security_version', '0.0.0' ), '1.13.2', '<' ) && class_exists( 'ADC_Security_Csp_Scanner' ) && ! empty( $options['csp_presets'] ) && is_array( $options['csp_presets'] ) ) {
-			$extra_sources = isset( $options['csp_extra_sources'] ) && is_array( $options['csp_extra_sources'] ) ? $options['csp_extra_sources'] : array();
+		if ( version_compare( $previous_version, '1.13.2', '<' ) && ! empty( $options['csp_presets'] ) && is_array( $options['csp_presets'] ) ) {
+			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-csp-scanner.php';
+			$extra_sources                = isset( $options['csp_extra_sources'] ) && is_array( $options['csp_extra_sources'] ) ? $options['csp_extra_sources'] : array();
 			$options['csp_extra_sources'] = ADC_Security_Csp_Scanner::expand_presets( $options['csp_presets'], $extra_sources );
 			$options['csp_presets']       = array();
-			$changed = true;
+			$changed                      = true;
 		}
 
-        if ( $changed ) {
-            update_option( 'adc_security_options', $options, false );
-        }
-    }
+		// 1.17.0: flush rewrite rules once when a custom login slug is active,
+		// and remove the leftover empty csp_presets key.
+		if ( version_compare( $previous_version, '1.17.0', '<' ) ) {
+			if ( ! empty( $options['custom_login_slug'] ) ) {
+				set_transient( 'adc_security_flush_rewrite_rules', true, 60 );
+			}
+			if ( array_key_exists( 'csp_presets', $options ) && empty( $options['csp_presets'] ) ) {
+				unset( $options['csp_presets'] );
+				$changed = true;
+			}
+		}
+
+		if ( $changed ) {
+			update_option( 'adc_security_options', $options, false );
+		}
+	}
 
 	/**
 	 * Include required files.
 	 */
 	private function includes() {
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-ip.php';
-		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-htaccess.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-keys.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-csp.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-csp-reports.php';
-		if ( file_exists( ADC_SECURITY_DIR . 'includes/class-adc-security-csp-scanner.php' ) ) {
-			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-csp-scanner.php';
-		}
-		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-csp-admin.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-settings.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-login.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-hardening.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-shapes-generator.php';
-			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-shapes-renderer.php';
-			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-shapes-validator.php';
-			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-shapes-captcha.php';
-			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-captcha.php';
-		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-updater.php';
+		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-shapes-renderer.php';
+		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-shapes-validator.php';
+		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-shapes-captcha.php';
+		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-captcha.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-logger.php';
-		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-score.php';
-		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-php-status.php';
-		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-cron-health.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-install.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-events.php';
-		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-stats.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-totp.php';
-		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-qr.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-2fa.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-rate-limit.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-firewall-matchers.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-firewall-registry.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-firewall-engine.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-firewall-rules.php';
-		if ( file_exists( ADC_SECURITY_DIR . 'includes/class-adc-security-firewall-admin.php' ) ) {
-			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-firewall-admin.php';
-		}
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-integrity.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-vulnerabilities.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-woo-rules.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-woocommerce.php';
 		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-users-columns.php';
 
+		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-cron-health.php';
+		// Always loaded: updates can also start from REST or remote management
+		// requests, and every one of them must pass the checksum check.
+		require_once ADC_SECURITY_DIR . 'includes/class-adc-security-updater.php';
+
 		if ( is_admin() ) {
+			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-htaccess.php';
+			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-csp-scanner.php';
+			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-csp-admin.php';
+			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-score.php';
+			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-php-status.php';
+			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-stats.php';
+			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-qr.php';
+			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-firewall-admin.php';
 			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-help.php';
 			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-dashboard.php';
 			require_once ADC_SECURITY_DIR . 'includes/class-adc-security-events-table.php';
@@ -340,30 +357,30 @@ class ADC_Security_Core {
 	 * Instantiate classes.
 	 */
 	private function instantiate() {
-		$this->logger    = new ADC_Security_Logger();
-		$this->htaccess  = new ADC_Security_Htaccess();
-		$this->csp       = new ADC_Security_Csp_Policy();
-		$this->csp_reports = new ADC_Security_Csp_Reports();
+		$this->logger         = new ADC_Security_Logger();
+		$this->csp            = new ADC_Security_Csp_Policy();
+		$this->csp_reports    = new ADC_Security_Csp_Reports();
 		$this->csp_reports->register();
-		$this->settings  = new ADC_Security_Settings( $this->htaccess );
-		$this->login     = new ADC_Security_Login();
-		$this->rate_limit = new ADC_Security_Rate_Limit();
+		$this->login          = new ADC_Security_Login();
+		$this->rate_limit     = new ADC_Security_Rate_Limit();
 		$this->firewall_rules = new ADC_Security_Firewall_Rules();
 		$this->firewall_rules->register();
-		if ( class_exists( 'ADC_Security_Firewall_Admin' ) ) {
-			ADC_Security_Firewall_Admin::init();
-		}
-		$this->integrity      = new ADC_Security_Integrity();
+		$this->integrity       = new ADC_Security_Integrity();
 		$this->vulnerabilities = new ADC_Security_Vulnerabilities();
-		$this->hardening = new ADC_Security_Hardening( $this->csp );
-		$this->captcha   = new ADC_Security_Captcha();
-		$this->events    = new ADC_Security_Events();
-		$this->woocommerce   = new ADC_Security_Woocommerce( null, $this->captcha );
-		$this->users_columns = new ADC_Security_Users_Columns();
+		$this->hardening       = new ADC_Security_Hardening( $this->csp );
+		$this->captcha         = new ADC_Security_Captcha();
+		$this->events          = new ADC_Security_Events();
+		$this->woocommerce     = new ADC_Security_Woocommerce( null, $this->captcha );
+		$this->users_columns   = new ADC_Security_Users_Columns();
 		ADC_Security_2fa::instance();
 
-        // Init Updater
-        new ADC_Security_Updater();
+		if ( is_admin() ) {
+			$this->htaccess = new ADC_Security_Htaccess();
+			$this->settings = new ADC_Security_Settings( $this->htaccess );
+			ADC_Security_Firewall_Admin::init();
+		}
+
+		new ADC_Security_Updater();
 	}
 
 	/**
@@ -376,12 +393,12 @@ class ADC_Security_Core {
 
 	/**
 	 * Add settings link to plugins page.
-	 * 
+	 *
 	 * @param array $links Plugin action links.
 	 * @return array Modified links.
 	 */
 	public function add_settings_link( $links ) {
-		$settings_link = '<a href="' . admin_url( 'admin.php?page=adc-security' ) . '">Settings</a>';
+		$settings_link = '<a href="' . esc_url( admin_url( 'admin.php?page=adc-security' ) ) . '">' . esc_html__( 'Settings', 'adc-security' ) . '</a>';
 		array_unshift( $links, $settings_link );
 		return $links;
 	}

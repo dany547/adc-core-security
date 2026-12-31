@@ -17,6 +17,26 @@ class ADC_Security_Settings {
 	const OPTION_NAME = 'adc_security_options';
 
 	/**
+	 * Slugs the custom login URL may never use because WordPress or a common
+	 * front-end route needs them.
+	 */
+	const RESERVED_LOGIN_SLUGS = array(
+		'wp-admin',
+		'wp-login',
+		'wp-login-php',
+		'wp-json',
+		'wp-content',
+		'wp-includes',
+		'wp-signup',
+		'wp-activate',
+		'admin',
+		'login',
+		'dashboard',
+		'feed',
+		'index-php',
+	);
+
+	/**
 	 * Fixed-rule .htaccess manager.
 	 *
 	 * @var ADC_Security_Htaccess
@@ -281,12 +301,12 @@ class ADC_Security_Settings {
         add_settings_field(
             'turnstile_secret_key',
             'Turnstile Secret Key',
-            array( $this, 'render_text_field' ),
+            array( $this, 'render_password_field' ),
             'adc_security_captcha',
             'adc_security_captcha_section',
             array(
                 'label_for' => 'turnstile_secret_key',
-                'description' => 'Required if using Cloudflare Turnstile.',
+                'description' => 'Required if using Cloudflare Turnstile. Leave blank to keep the saved key.',
             )
         );
 
@@ -404,7 +424,7 @@ class ADC_Security_Settings {
 			'adc_security_hardening_section',
 			array(
 				'label_for' => 'disable_xmlrpc',
-				'description' => 'Completely disables XML-RPC. Proceed with caution if you use the WordPress mobile app or external services like Jetpack.',
+				'description' => 'Completely disables XML-RPC, including pingbacks. Proceed with caution if you use the WordPress mobile app or external services like Jetpack.',
 			)
 		);
 
@@ -521,7 +541,7 @@ class ADC_Security_Settings {
             'adc_security_hardening_section',
             array(
                 'label_for' => 'prevent_user_enumeration',
-                'description' => 'Blocks public access to <code>?author=N</code> queries and the REST <code>wp/v2/users</code> endpoints. Also hides usernames in the sitemap, embeds and login error messages. Unauthenticated visitors are redirected or receive a 403. Disable if you rely on public author archives.',
+                'description' => 'Blocks public <code>?author=</code> and <code>?author_name=</code> queries and the REST <code>wp/v2/users</code> endpoints. Also hides usernames in the sitemap, embeds and login error messages. Public <code>/author/name</code> pages stay available. Unauthenticated visitors are redirected or receive a 403.',
             )
         );
 
@@ -1391,12 +1411,27 @@ class ADC_Security_Settings {
 		header( 'Content-Disposition: attachment; filename="adc-security-activity-' . gmdate( 'Y-m-d' ) . '.csv"' );
 
 		$output = fopen( 'php://output', 'w' );
-		fputcsv( $output, array( 'Time', 'Type', 'Severity', 'User ID', 'Username', 'IP', 'Object', 'Context' ) );
+		fputcsv( $output, array( 'Time', 'Type', 'Severity', 'User ID', 'Username', 'IP', 'Object', 'Context' ), ',', '"', '\\' );
 		foreach ( (array) $rows as $row ) {
-			fputcsv( $output, $row );
+			$cells = array_map( array( __CLASS__, 'csv_cell' ), (array) $row );
+			fputcsv( $output, $cells, ',', '"', '\\' );
 		}
 		fclose( $output );
 		exit;
+	}
+
+	/**
+	 * Neutralise spreadsheet formula prefixes in one CSV cell.
+	 *
+	 * @param mixed $value Cell value.
+	 * @return string
+	 */
+	public static function csv_cell( $value ) {
+		$value = (string) $value;
+		if ( '' !== $value && 1 === preg_match( '/^\s*(?:[=+\-@]|[\t\r])/', $value ) ) {
+			return "'" . $value;
+		}
+		return $value;
 	}
 
 	/**
@@ -1674,18 +1709,37 @@ class ADC_Security_Settings {
 	 * @return array Sanitized data.
 	 */
 	public function sanitize_settings( $input ) {
+		$input       = is_array( $input ) ? $input : array();
 		$old_options = get_option( self::OPTION_NAME, array() );
+		$old_options = is_array( $old_options ) ? $old_options : array();
 
 		$new_input = $old_options;
 
 		if ( isset( $input['custom_login_slug'] ) ) {
-			$new_input['custom_login_slug'] = sanitize_title( $input['custom_login_slug'] );
+			$slug = sanitize_title( wp_unslash( is_string( $input['custom_login_slug'] ) ? $input['custom_login_slug'] : '' ) );
+			$current = isset( $old_options['custom_login_slug'] ) ? (string) $old_options['custom_login_slug'] : '';
+			// A slug already in use stays valid, so unrelated saves never report it.
+			if ( '' === $slug || $slug === $current || ! $this->is_login_slug_unavailable( $slug ) ) {
+				$new_input['custom_login_slug'] = $slug;
+			} else {
+				add_settings_error(
+					self::OPTION_NAME,
+					'adc_security_login_slug_invalid',
+					esc_html( sprintf( 'The login slug "%s" is reserved or already used by a page. The previous value was kept.', $slug ) ),
+					'error'
+				);
+				if ( array_key_exists( 'custom_login_slug', $old_options ) ) {
+					$new_input['custom_login_slug'] = $old_options['custom_login_slug'];
+				} else {
+					unset( $new_input['custom_login_slug'] );
+				}
+			}
 		}
 		if ( isset( $input['bf_max_attempts'] ) ) {
-			$new_input['bf_max_attempts'] = absint( $input['bf_max_attempts'] );
+			$new_input['bf_max_attempts'] = max( 1, absint( $input['bf_max_attempts'] ) );
 		}
 		if ( isset( $input['bf_lockout_duration'] ) ) {
-			$new_input['bf_lockout_duration'] = absint( $input['bf_lockout_duration'] );
+			$new_input['bf_lockout_duration'] = max( 1, absint( $input['bf_lockout_duration'] ) );
 		}
 		if ( isset( $input['captcha_type'] ) ) {
 			$captcha_type              = sanitize_key( $input['captcha_type'] );
@@ -1708,10 +1762,14 @@ class ADC_Security_Settings {
 			$new_input[ $key ] = max( $range[0], min( $range[1], absint( $input[ $key ] ) ) );
 		}
 		if ( isset( $input['turnstile_site_key'] ) ) {
-			$new_input['turnstile_site_key'] = sanitize_text_field( $input['turnstile_site_key'] );
+			$new_input['turnstile_site_key'] = sanitize_text_field( wp_unslash( is_string( $input['turnstile_site_key'] ) ? $input['turnstile_site_key'] : '' ) );
 		}
 		if ( isset( $input['turnstile_secret_key'] ) ) {
-			$new_input['turnstile_secret_key'] = sanitize_text_field( $input['turnstile_secret_key'] );
+			$posted_secret = sanitize_text_field( wp_unslash( is_string( $input['turnstile_secret_key'] ) ? $input['turnstile_secret_key'] : '' ) );
+			// The field is never rendered with the stored value; blank means unchanged.
+			if ( '' !== $posted_secret ) {
+				$new_input['turnstile_secret_key'] = $posted_secret;
+			}
 		}
 
 		// Auto Updates
@@ -1783,25 +1841,46 @@ class ADC_Security_Settings {
 		if ( isset( $input['csp_mode'] ) ) {
 			$new_input['csp_mode'] = in_array( $input['csp_mode'], array( 'off', 'standard', 'custom' ), true ) ? $input['csp_mode'] : 'off';
 		}
-		if ( isset( $input['csp_presets'] ) ) {
-			// Presets are no longer offered in the UI. The core upgrade expands saved presets
-			// into csp_extra_sources, so a posted preset list is simply emptied.
-			$new_input['csp_presets'] = array();
-		}
 		if ( isset( $input['csp_extra_sources'] ) && is_array( $input['csp_extra_sources'] ) ) {
-			$extra = array();
-			foreach ( ADC_Security_Csp_Policy::get_directives() as $directive ) {
-				$raw = isset( $input['csp_extra_sources'][ $directive ] ) && is_string( $input['csp_extra_sources'][ $directive ] ) ? wp_unslash( $input['csp_extra_sources'][ $directive ] ) : '';
-				$extra[ $directive ] = ADC_Security_Csp_Admin::sanitize_csp_source_list( $raw );
+			$directives = ADC_Security_Csp_Policy::get_directives();
+			$extra      = array();
+			foreach ( $input['csp_extra_sources'] as $directive => $posted ) {
+				if ( ! is_string( $directive ) || ! in_array( $directive, $directives, true ) ) {
+					continue;
+				}
+				if ( is_string( $posted ) ) {
+					$extra[ $directive ] = ADC_Security_Csp_Admin::sanitize_csp_source_list( wp_unslash( $posted ) );
+				} elseif ( is_array( $posted ) ) {
+					$clean = array();
+					foreach ( $posted as $source ) {
+						if ( ! is_string( $source ) ) {
+							continue;
+						}
+						$valid = ADC_Security_Csp_Policy::sanitize_source( wp_unslash( $source ) );
+						if ( '' !== $valid && ! in_array( $valid, $clean, true ) ) {
+							$clean[] = $valid;
+						}
+						if ( count( $clean ) >= 50 ) {
+							break;
+						}
+					}
+					$extra[ $directive ] = $clean;
+				} else {
+					$extra[ $directive ] = array();
+				}
 			}
 			$new_input['csp_extra_sources'] = $extra;
 		}
 		if ( isset( $input['csp_removed_defaults'] ) && is_array( $input['csp_removed_defaults'] ) ) {
 			// Only default sources can be removed; anything else posted is ignored.
-			$removed = array();
-			foreach ( ADC_Security_Csp_Policy::get_default_sources() as $directive => $sources ) {
-				$posted = isset( $input['csp_removed_defaults'][ $directive ] ) && is_array( $input['csp_removed_defaults'][ $directive ] ) ? array_filter( $input['csp_removed_defaults'][ $directive ], 'is_string' ) : array();
-				$removed[ $directive ] = array_values( array_intersect( $sources, $posted ) );
+			$defaults = ADC_Security_Csp_Policy::get_default_sources();
+			$removed  = array();
+			foreach ( $input['csp_removed_defaults'] as $directive => $posted ) {
+				if ( ! is_string( $directive ) || ! isset( $defaults[ $directive ] ) || ! is_array( $posted ) ) {
+					continue;
+				}
+				$posted = array_filter( $posted, 'is_string' );
+				$removed[ $directive ] = array_values( array_intersect( $defaults[ $directive ], $posted ) );
 			}
 			$new_input['csp_removed_defaults'] = $removed;
 		}
@@ -1907,12 +1986,27 @@ class ADC_Security_Settings {
 			$new_input['trusted_proxies'] = $this->sanitize_ip_list( $input['trusted_proxies'] );
 		}
 
-		// Flush rewriting rules if custom login slug changes.
-		if ( isset( $old_options['custom_login_slug'] ) && isset( $new_input['custom_login_slug'] ) && $old_options['custom_login_slug'] !== $new_input['custom_login_slug'] ) {
+		// Flush rewriting rules when the custom login slug is set for the first time or changes.
+		$old_slug = isset( $old_options['custom_login_slug'] ) ? (string) $old_options['custom_login_slug'] : '';
+		$new_slug = isset( $new_input['custom_login_slug'] ) ? (string) $new_input['custom_login_slug'] : '';
+		if ( $old_slug !== $new_slug ) {
 			set_transient( 'adc_security_flush_rewrite_rules', true, 60 );
 		}
 
 		return $new_input;
+	}
+
+	/**
+	 * Whether a custom login slug is reserved or already used by a page.
+	 *
+	 * @param string $slug Sanitised slug.
+	 * @return bool
+	 */
+	private function is_login_slug_unavailable( $slug ) {
+		if ( in_array( $slug, self::RESERVED_LOGIN_SLUGS, true ) ) {
+			return true;
+		}
+		return function_exists( 'get_page_by_path' ) && (bool) get_page_by_path( $slug );
 	}
 
 	/**
@@ -1953,17 +2047,6 @@ class ADC_Security_Settings {
 	 */
 	public function render_vulnerability_feed_section_intro() {
 		echo '<p>The daily component scan always checks plugin maintenance health locally. The optional cross-reference below adds known CVEs for the installed WordPress version and the active plugins, using the free and open WPVulnerability API (no API key, no account).</p>';
-	}
-
-	/**
-	 * Read an array-valued option from a stored options array.
-	 *
-	 * @param array  $options Stored options.
-	 * @param string $key     Option key.
-	 * @return array
-	 */
-	private function get_option_array( $options, $key ) {
-		return isset( $options[ $key ] ) && is_array( $options[ $key ] ) ? $options[ $key ] : array();
 	}
 
 	/**
@@ -2180,6 +2263,13 @@ class ADC_Security_Settings {
 				<div class="notice notice-warning inline"><p><?php echo esc_html( $status['error'] ); ?></p></div>
 			<?php elseif ( ! $status['supported'] ) : ?>
 				<div class="notice notice-warning inline"><p>Automatic changes are disabled on this server family. Use the fixed rules as a reference for the server administrator.</p></div>
+				<?php if ( method_exists( 'ADC_Security_Htaccess', 'nginx_snippet' ) ) : ?>
+					<?php $snippet = ADC_Security_Htaccess::nginx_snippet(); ?>
+					<?php if ( is_string( $snippet ) && '' !== $snippet ) : ?>
+						<p class="adc-block-label"><strong><?php esc_html_e( 'Equivalent server configuration', 'adc-security' ); ?></strong></p>
+						<pre class="adc-csp-preview"><code><?php echo esc_html( $snippet ); ?></code></pre>
+					<?php endif; ?>
+				<?php endif; ?>
 				<?php if ( $status['managed'] ) : ?>
 					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 						<input type="hidden" name="action" value="adc_security_revert_htaccess">
@@ -2245,7 +2335,7 @@ class ADC_Security_Settings {
 		<div class="adc-keys-controls adc-admin-panel" id="adc-security-keys">
 			<h2>Security Keys <?php ADC_Security_Help::render_button( 'security_keys' ); ?></h2>
 			<?php if ( 'regenerated' === $result ) : ?>
-				<div class="notice notice-success inline"><p>ADC Security: new authentication keys were fetched from WordPress.org and applied. All logged-in sessions, including yours, were invalidated.</p></div>
+				<div class="notice notice-success inline"><p>ADC Security: new authentication keys were generated on this server and applied. Two-factor authentication keeps working; all logged-in sessions, including yours, were invalidated.</p></div>
 			<?php elseif ( 'restored' === $result ) : ?>
 				<div class="notice notice-success inline"><p>ADC Security: the previous authentication keys were restored.</p></div>
 			<?php elseif ( 'error' === $result ) : ?>
@@ -2257,12 +2347,12 @@ class ADC_Security_Settings {
 			<?php elseif ( ! $status['writable'] ) : ?>
 				<div class="notice notice-warning inline"><p>wp-config.php is not writable by the web server, so keys cannot be regenerated automatically.</p></div>
 			<?php else : ?>
-				<p class="description">Fetches new AUTH_KEY/SALT values from the official WordPress.org secret-key service and replaces the existing definitions in wp-config.php. A backup of the current file is kept until the next regeneration. This immediately invalidates all logged-in sessions, including your own.</p>
+				<p class="description">Generates new AUTH_KEY/SALT values on this server and replaces the existing definitions in wp-config.php. A backup of the old key lines is kept so Restore can put them back. Two-factor authentication keeps working, and everyone, including you, is logged out immediately.</p>
 				<div>
 					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="adc-inline-form">
 						<input type="hidden" name="action" value="adc_security_regenerate_keys">
 						<?php wp_nonce_field( 'adc_security_regenerate_keys', 'adc_security_keys_nonce' ); ?>
-						<button type="submit" class="button button-primary" onclick="return confirm('Regenerate security keys now? This will log out every currently logged-in user, including you.');">Regenerate Security Keys</button>
+						<button type="submit" class="button button-primary" onclick="return confirm('Regenerate security keys now? Everyone, including you, will be logged out. Two-factor authentication keeps working.');">Regenerate Security Keys</button>
 					</form>
 					<?php if ( $status['has_backup'] ) : ?>
 						<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="adc-inline-form adc-inline-form-tight">
@@ -2290,14 +2380,15 @@ class ADC_Security_Settings {
 			'adc_keys_symlink'                => 'wp-config.php is a symlink and was not modified.',
 			'adc_keys_invalid_path'          => 'wp-config.php could not be resolved.',
 			'adc_keys_not_writable'          => 'wp-config.php is not writable.',
-			'adc_keys_fetch_failed'          => 'The WordPress.org secret-key service could not be reached.',
-			'adc_keys_incomplete_response'   => 'The secret-key service response was incomplete.',
+			'adc_keys_generation_failed'     => 'WordPress did not generate distinct, safe security keys. No changes were made.',
 			'adc_keys_definition_not_found'  => 'One or more key definitions could not be found in wp-config.php. No changes were made.',
 			'adc_keys_no_change'             => 'No key definitions were changed.',
 			'adc_keys_too_large'             => 'wp-config.php is larger than the safe processing limit.',
 			'adc_keys_unreadable'            => 'wp-config.php could not be read.',
 			'adc_keys_dir_not_writable'      => 'The wp-config.php directory is not writable.',
+			'adc_keys_temp_failed'           => 'A temporary wp-config.php file could not be created.',
 			'adc_keys_write_failed'          => 'The temporary wp-config.php file could not be written completely.',
+			'adc_keys_permissions_failed'    => 'The wp-config.php file permissions could not be preserved.',
 			'adc_keys_rename_failed'         => 'The updated wp-config.php file could not be installed.',
 			'adc_keys_no_backup'             => 'No matching security key backup is available.',
 		);
@@ -2345,6 +2436,20 @@ class ADC_Security_Settings {
 		<?php if ( ! empty( $args['prefix'] ) ) : ?>
 			</span>
 		<?php endif; ?>
+		<?php $this->render_field_description( $args ); ?>
+		<?php
+	}
+
+	/**
+	 * Render a password field without ever printing the stored secret.
+	 *
+	 * @param array $args Field arguments.
+	 */
+	public function render_password_field( $args ) {
+		$options   = get_option( self::OPTION_NAME );
+		$has_value = isset( $options[ $args['label_for'] ] ) && '' !== (string) $options[ $args['label_for'] ];
+		?>
+		<input type="password" id="<?php echo esc_attr( $args['label_for'] ); ?>" name="<?php echo esc_attr( self::OPTION_NAME . '[' . $args['label_for'] . ']' ); ?>" autocomplete="new-password"<?php echo $has_value ? ' placeholder="' . esc_attr__( 'Saved - leave blank to keep', 'adc-security' ) . '"' : ''; ?><?php echo ! empty( $args['description'] ) ? ' aria-describedby="' . esc_attr( $args['label_for'] . '-description' ) . '"' : ''; ?>>
 		<?php $this->render_field_description( $args ); ?>
 		<?php
 	}

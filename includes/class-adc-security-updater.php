@@ -14,11 +14,22 @@ if ( ! defined( 'ABSPATH' ) ) {
 class ADC_Security_Updater {
 
 	/**
-	 * GitHub API response cache.
-	 *
-	 * @var object|false
+	 * Transient key for caching the latest complete GitHub release.
 	 */
-	private $release = false;
+	const RELEASE_CACHE_KEY = 'adc_update_latest_release';
+
+	/**
+	 * Expected release archive and checksum asset names.
+	 */
+	const ZIP_ASSET_NAME      = 'adc-security.zip';
+	const CHECKSUM_ASSET_NAME = 'adc-security.zip.sha256';
+
+	/**
+	 * In-memory GitHub API response cache (null = uninitialized, false = failed).
+	 *
+	 * @var object|false|null
+	 */
+	private $release = null;
 
 	/**
 	 * Constructor.
@@ -26,7 +37,7 @@ class ADC_Security_Updater {
 	public function __construct() {
 		add_filter( 'pre_set_site_transient_update_plugins', array( $this, 'check_update' ) );
 		add_filter( 'plugins_api', array( $this, 'check_info' ), 10, 3 );
-		add_filter( 'upgrader_pre_download', array( $this, 'verify_package_checksum' ), 10, 3 );
+		add_filter( 'upgrader_pre_download', array( $this, 'verify_package_checksum' ), 10, 4 );
 	}
 
 	/**
@@ -63,11 +74,14 @@ class ADC_Security_Updater {
 			return $transient;
 		}
 
-		// A release without the installable archive tells us nothing reliable
-		// about the installed state, so leave both keys untouched.
-		$download_url = $this->find_zip_asset( $release );
+		// A release without both the installable archive and its SHA-256 checksum
+		// asset is incomplete (for example, during the brief window after a tag
+		// is created before release assets are uploaded), so leave both keys
+		// untouched and do not offer the update.
+		$download_url = $this->find_release_asset( $release, self::ZIP_ASSET_NAME );
+		$checksum_url = $this->find_release_asset( $release, self::CHECKSUM_ASSET_NAME );
 
-		if ( ! $download_url ) {
+		if ( ! $download_url || ! $checksum_url ) {
 			return $transient;
 		}
 
@@ -132,7 +146,7 @@ class ADC_Security_Updater {
 			return $result;
 		}
 
-		if ( 'adc-security' !== $args->slug ) {
+		if ( ! is_object( $args ) || empty( $args->slug ) || 'adc-security' !== $args->slug ) {
 			return $result;
 		}
 
@@ -143,9 +157,10 @@ class ADC_Security_Updater {
 		}
 
 		$remote_version = $this->parse_version( $release->tag_name );
-		$download_url   = $this->find_zip_asset( $release );
+		$download_url   = $this->find_release_asset( $release, self::ZIP_ASSET_NAME );
+		$checksum_url   = $this->find_release_asset( $release, self::CHECKSUM_ASSET_NAME );
 
-		if ( ! $remote_version || ! $download_url ) {
+		if ( ! $remote_version || ! $download_url || ! $checksum_url ) {
 			return $result;
 		}
 
@@ -174,11 +189,26 @@ class ADC_Security_Updater {
 	/**
 	 * Fetch and cache the latest GitHub release.
 	 *
+	 * Complete releases (those shipping both adc-security.zip and
+	 * adc-security.zip.sha256) are cached in a short transient to avoid GitHub
+	 * API rate limits. Incomplete releases (such as the few seconds after a tag
+	 * is pushed before release assets finish uploading) are never persisted to
+	 * the transient so the update is picked up promptly once assets appear.
+	 *
+	 * @param bool $force_refresh Skip caches and query GitHub directly.
 	 * @return object|false
 	 */
-	private function get_latest_release() {
-		if ( false !== $this->release ) {
+	private function get_latest_release( $force_refresh = false ) {
+		if ( ! $force_refresh && null !== $this->release ) {
 			return $this->release;
+		}
+
+		if ( ! $force_refresh && function_exists( 'get_transient' ) ) {
+			$cached = get_transient( self::RELEASE_CACHE_KEY );
+			if ( is_object( $cached ) && isset( $cached->tag_name ) ) {
+				$this->release = $cached;
+				return $this->release;
+			}
 		}
 
 		if ( ! defined( 'ADC_SECURITY_UPDATE_URL' ) ) {
@@ -195,12 +225,12 @@ class ADC_Security_Updater {
 			),
 		) );
 
-		if ( is_wp_error( $request ) || wp_remote_retrieve_response_code( $request ) !== 200 ) {
+		if ( is_wp_error( $request ) || 200 !== (int) wp_remote_retrieve_response_code( $request ) ) {
 			$this->release = false;
 			return false;
 		}
 
-		$body  = wp_remote_retrieve_body( $request );
+		$body    = wp_remote_retrieve_body( $request );
 		$release = json_decode( $body );
 
 		if ( ! is_object( $release ) || ! isset( $release->tag_name ) ) {
@@ -209,6 +239,16 @@ class ADC_Security_Updater {
 		}
 
 		$this->release = $release;
+
+		if (
+			function_exists( 'set_transient' ) &&
+			$this->find_release_asset( $release, self::ZIP_ASSET_NAME ) &&
+			$this->find_release_asset( $release, self::CHECKSUM_ASSET_NAME )
+		) {
+			$ttl = defined( 'MINUTE_IN_SECONDS' ) ? 15 * MINUTE_IN_SECONDS : 900;
+			set_transient( self::RELEASE_CACHE_KEY, $release, $ttl );
+		}
+
 		return $this->release;
 	}
 
@@ -219,9 +259,9 @@ class ADC_Security_Updater {
 	 * @return string|false
 	 */
 	private function parse_version( $tag_name ) {
-		$version = preg_replace( '/^v/i', '', trim( $tag_name ) );
+		$version = preg_replace( '/^v/i', '', trim( (string) $tag_name ) );
 
-		if ( preg_match( '/^\d+\.\d+\.\d+/', $version ) ) {
+		if ( preg_match( '/^\d+\.\d+\.\d+$/', $version ) ) {
 			return $version;
 		}
 
@@ -229,23 +269,106 @@ class ADC_Security_Updater {
 	}
 
 	/**
-	 * Get the WordPress plugin archive from a release.
+	 * Return the configured GitHub repository slug (owner/repo).
 	 *
-	 * GitHub's generated source archives use a repository-and-tag directory
-	 * name, which does not match this plugin's installed directory. Releases
-	 * must therefore include an adc-security.zip asset rooted at adc-security/.
-	 *
-	 * @param object $release GitHub release object.
-	 * @return string|false
+	 * @return string
 	 */
-	private function find_zip_asset( $release ) {
-		if ( empty( $release->assets ) || ! is_array( $release->assets ) ) {
+	private function get_github_repo() {
+		return defined( 'ADC_SECURITY_GITHUB_REPO' ) ? trim( (string) ADC_SECURITY_GITHUB_REPO, '/' ) : '';
+	}
+
+	/**
+	 * Check whether a URL is an allowed HTTPS release asset URL for this repo.
+	 *
+	 * Accepts only https:// URLs on github.com (scoped to this repository's
+	 * releases/download path), objects.githubusercontent.com, or
+	 * release-assets.githubusercontent.com.
+	 *
+	 * @param string $url Asset URL.
+	 * @return bool
+	 */
+	public function is_allowed_asset_url( $url ) {
+		if ( ! is_string( $url ) || '' === $url ) {
 			return false;
 		}
 
-		foreach ( $release->assets as $asset ) {
-			if ( isset( $asset->name, $asset->browser_download_url ) && 'adc-security.zip' === $asset->name ) {
-				return $asset->browser_download_url;
+		$parts = parse_url( $url );
+		if ( ! is_array( $parts ) || empty( $parts['scheme'] ) || empty( $parts['host'] ) ) {
+			return false;
+		}
+
+		if ( 'https' !== strtolower( $parts['scheme'] ) ) {
+			return false;
+		}
+
+		if ( isset( $parts['user'] ) || isset( $parts['pass'] ) ) {
+			return false;
+		}
+
+		$host = strtolower( $parts['host'] );
+		$path = isset( $parts['path'] ) ? $parts['path'] : '';
+
+		if ( '' === $path || false !== strpos( $path, '..' ) ) {
+			return false;
+		}
+
+		$repo = strtolower( $this->get_github_repo() );
+		if ( '' === $repo ) {
+			return false;
+		}
+
+		if ( 'github.com' === $host ) {
+			$prefix = '/' . $repo . '/releases/download/';
+			return 0 === strpos( strtolower( $path ), $prefix );
+		}
+
+		if ( 'objects.githubusercontent.com' === $host || 'release-assets.githubusercontent.com' === $host ) {
+			return true;
+		}
+
+		return false;
+	}
+
+	/**
+	 * Determine whether a package URL points to this repository's release asset
+	 * (regardless of scheme, so non-HTTPS attempts for our repo fail closed).
+	 *
+	 * @param string $package Package URL.
+	 * @return bool
+	 */
+	private function is_own_package_url( $package ) {
+		if ( ! is_string( $package ) || '' === $package ) {
+			return false;
+		}
+
+		$parts = parse_url( $package );
+		if ( ! is_array( $parts ) || empty( $parts['host'] ) ) {
+			return false;
+		}
+
+		$host = strtolower( $parts['host'] );
+		$path = isset( $parts['path'] ) ? strtolower( $parts['path'] ) : '';
+		$repo = strtolower( $this->get_github_repo() );
+
+		if ( '' === $repo ) {
+			return false;
+		}
+
+		if ( 'github.com' === $host ) {
+			return 0 === strpos( $path, '/' . $repo . '/' );
+		}
+
+		if ( 'objects.githubusercontent.com' === $host || 'release-assets.githubusercontent.com' === $host ) {
+			if ( false !== strpos( $path, '/' . $repo . '/' ) ) {
+				return true;
+			}
+			$suffix = '/' . self::ZIP_ASSET_NAME;
+			if ( substr( $path, -strlen( $suffix ) ) === $suffix ) {
+				return true;
+			}
+			$query = isset( $parts['query'] ) ? strtolower( $parts['query'] ) : '';
+			if ( false !== strpos( $query, self::ZIP_ASSET_NAME ) ) {
+				return true;
 			}
 		}
 
@@ -253,22 +376,39 @@ class ADC_Security_Updater {
 	}
 
 	/**
-	 * Find a published "adc-security.zip.sha256" checksum asset for a release.
+	 * Determine whether an upgrader download belongs to this plugin.
 	 *
-	 * The file is expected to contain a single lowercase hex SHA-256 digest,
-	 * generated with e.g. `sha256sum adc-security.zip`.
-	 *
-	 * @param object $release GitHub release object.
-	 * @return string|false Download URL of the checksum asset, or false.
+	 * @param string $package    Package URL.
+	 * @param array  $hook_extra Extra arguments passed by WP_Upgrader.
+	 * @return bool
 	 */
-	private function find_checksum_asset( $release ) {
-		if ( empty( $release->assets ) || ! is_array( $release->assets ) ) {
-			return false;
+	private function is_own_plugin_package( $package, $hook_extra = array() ) {
+		if (
+			is_array( $hook_extra ) &&
+			! empty( $hook_extra['plugin'] ) &&
+			defined( 'ADC_SECURITY_FILE' ) &&
+			function_exists( 'plugin_basename' )
+		) {
+			if ( plugin_basename( ADC_SECURITY_FILE ) === $hook_extra['plugin'] ) {
+				return true;
+			}
+			if ( ! $this->is_own_package_url( $package ) ) {
+				return false;
+			}
 		}
 
-		foreach ( $release->assets as $asset ) {
-			if ( isset( $asset->name, $asset->browser_download_url ) && 'adc-security.zip.sha256' === $asset->name ) {
-				return $asset->browser_download_url;
+		if ( $this->is_own_package_url( $package ) ) {
+			return true;
+		}
+
+		if ( is_string( $package ) && '' !== $package ) {
+			$parts = parse_url( $package );
+			$host  = is_array( $parts ) && ! empty( $parts['host'] ) ? strtolower( $parts['host'] ) : '';
+			if ( 'objects.githubusercontent.com' === $host || 'release-assets.githubusercontent.com' === $host ) {
+				$release = $this->get_latest_release();
+				if ( $release && $this->find_release_asset( $release, self::ZIP_ASSET_NAME ) === $package ) {
+					return true;
+				}
 			}
 		}
 
@@ -276,39 +416,113 @@ class ADC_Security_Updater {
 	}
 
 	/**
-	 * Verify the downloaded plugin package against a published SHA-256 checksum
-	 * before WordPress installs it, guarding against a compromised or
-	 * MITM'd release asset (the update transient only carries a URL, which
-	 * WordPress core would otherwise trust and install unverified).
+	 * Find a named asset in a GitHub release object and validate its URL.
 	 *
-	 * If the release does not publish a checksum asset, the default download
-	 * behavior is left untouched so existing releases keep updating; once a
-	 * release does publish one, a mismatch or download failure hard-aborts
-	 * the update.
+	 * @param object $release  GitHub release object.
+	 * @param string $filename Exact asset filename.
+	 * @return string|false Allowed HTTPS download URL, or false.
+	 */
+	private function find_release_asset( $release, $filename ) {
+		if ( empty( $release->assets ) || ! is_array( $release->assets ) ) {
+			return false;
+		}
+
+		foreach ( $release->assets as $asset ) {
+			if ( isset( $asset->name, $asset->browser_download_url ) && $filename === $asset->name ) {
+				if ( $this->is_allowed_asset_url( $asset->browser_download_url ) ) {
+					return $asset->browser_download_url;
+				}
+				return false;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Parse a sha256sum file body ("HASH  adc-security.zip" or bare "HASH").
 	 *
-	 * @param bool|WP_Error $reply    Short-circuit value from other filters.
-	 * @param string        $package  Package URL WordPress is about to download.
-	 * @param WP_Upgrader   $upgrader Upgrader instance.
+	 * @param string $body     Raw .sha256 file contents.
+	 * @param string $filename Expected archive filename.
+	 * @return string|false Lowercase 64-char hex SHA-256 digest, or false.
+	 */
+	public static function parse_checksum( $body, $filename = self::ZIP_ASSET_NAME ) {
+		$body = trim( (string) $body );
+		if ( '' === $body ) {
+			return false;
+		}
+
+		$lines = preg_split( '/\r\n|\r|\n/', $body );
+		$lines = array_values( array_filter( array_map( 'trim', $lines ), 'strlen' ) );
+
+		if ( empty( $lines ) ) {
+			return false;
+		}
+
+		if ( 1 === count( $lines ) && preg_match( '/^([a-f0-9]{64})$/i', $lines[0], $m ) ) {
+			return strtolower( $m[1] );
+		}
+
+		foreach ( $lines as $line ) {
+			if ( preg_match( '/^([a-f0-9]{64})\s+\*?([^\s]+)$/i', $line, $m ) ) {
+				if ( basename( $m[2] ) === $filename ) {
+					return strtolower( $m[1] );
+				}
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Verify the downloaded plugin package against the release's published
+	 * SHA-256 checksum before WordPress installs it.
+	 *
+	 * Other plugins' packages pass through untouched. For this plugin's own
+	 * package, every failure mode fails closed with a WP_Error: disallowed URL,
+	 * GitHub API failure, release mismatch, missing or unreadable .sha256 asset,
+	 * malformed digest, or hash mismatch (deleting the temporary file).
+	 *
+	 * @param bool|WP_Error $reply      Short-circuit value from other filters.
+	 * @param string        $package    Package URL WordPress is about to download.
+	 * @param WP_Upgrader   $upgrader   Upgrader instance.
+	 * @param array         $hook_extra Extra arguments passed by WP_Upgrader.
 	 * @return bool|WP_Error|string
 	 */
-	public function verify_package_checksum( $reply, $package, $upgrader ) {
+	public function verify_package_checksum( $reply, $package, $upgrader, $hook_extra = array() ) {
 		if ( false !== $reply ) {
 			return $reply;
 		}
 
+		if ( ! $this->is_own_plugin_package( $package, $hook_extra ) ) {
+			return $reply;
+		}
+
+		if ( ! $this->is_allowed_asset_url( $package ) ) {
+			return new WP_Error( 'adc_update_invalid_package_url', 'ADC Security: the update package URL is not an allowed HTTPS release asset for this repository. Update aborted.' );
+		}
+
 		$release = $this->get_latest_release();
 		if ( ! $release ) {
-			return $reply;
+			return new WP_Error( 'adc_update_release_unavailable', 'ADC Security: release metadata could not be retrieved from GitHub to verify the update. Update aborted.' );
 		}
 
-		$download_url = $this->find_zip_asset( $release );
+		$download_url = $this->find_release_asset( $release, self::ZIP_ASSET_NAME );
 		if ( ! $download_url || $download_url !== $package ) {
-			return $reply;
+			// Bypass transient cache once in case a newer release was just published.
+			$release = $this->get_latest_release( true );
+			if ( ! $release ) {
+				return new WP_Error( 'adc_update_release_unavailable', 'ADC Security: release metadata could not be retrieved from GitHub to verify the update. Update aborted.' );
+			}
+			$download_url = $this->find_release_asset( $release, self::ZIP_ASSET_NAME );
+			if ( ! $download_url || $download_url !== $package ) {
+				return new WP_Error( 'adc_update_package_mismatch', 'ADC Security: the update package URL does not match the latest verified release. Check for updates again and retry.' );
+			}
 		}
 
-		$checksum_url = $this->find_checksum_asset( $release );
+		$checksum_url = $this->find_release_asset( $release, self::CHECKSUM_ASSET_NAME );
 		if ( ! $checksum_url ) {
-			return $reply;
+			return new WP_Error( 'adc_update_checksum_missing', 'ADC Security: the release does not provide a valid SHA-256 checksum asset. Update aborted.' );
 		}
 
 		$checksum_request = wp_remote_get( $checksum_url, array(
@@ -320,10 +534,8 @@ class ADC_Security_Updater {
 			return new WP_Error( 'adc_update_checksum_unavailable', 'ADC Security: the release checksum could not be retrieved. Update aborted.' );
 		}
 
-		$expected = strtolower( trim( wp_remote_retrieve_body( $checksum_request ) ) );
-		$expected = preg_replace( '/\s.*$/', '', $expected ); // Tolerate "sha256sum"-style "<hash>  <filename>" output.
-
-		if ( ! preg_match( '/^[a-f0-9]{64}$/', $expected ) ) {
+		$expected = self::parse_checksum( wp_remote_retrieve_body( $checksum_request ), self::ZIP_ASSET_NAME );
+		if ( false === $expected ) {
 			return new WP_Error( 'adc_update_checksum_invalid', 'ADC Security: the release checksum has an unexpected format. Update aborted.' );
 		}
 
@@ -336,9 +548,15 @@ class ADC_Security_Updater {
 			return $temp_file;
 		}
 
-		$actual = hash_file( 'sha256', $temp_file );
-		if ( ! hash_equals( $expected, (string) $actual ) ) {
-			wp_delete_file( $temp_file );
+		$actual = ( is_string( $temp_file ) && is_readable( $temp_file ) ) ? hash_file( 'sha256', $temp_file ) : false;
+		if ( ! is_string( $actual ) || ! hash_equals( $expected, strtolower( $actual ) ) ) {
+			if ( is_string( $temp_file ) && '' !== $temp_file ) {
+				if ( function_exists( 'wp_delete_file' ) ) {
+					wp_delete_file( $temp_file );
+				} elseif ( is_file( $temp_file ) ) {
+					@unlink( $temp_file ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+				}
+			}
 			return new WP_Error( 'adc_update_checksum_mismatch', 'ADC Security: the downloaded update package failed checksum verification. Update aborted.' );
 		}
 
@@ -364,7 +582,7 @@ class ADC_Security_Updater {
 	}
 
 	/**
-	 * Convert Markdown release body to basic HTML for the details popup.
+	 * Format the plain-text release body as safe HTML for the details popup.
 	 *
 	 * @param object $release GitHub release object.
 	 * @return string
@@ -376,8 +594,7 @@ class ADC_Security_Updater {
 			return '<p>No release notes available.</p>';
 		}
 
-		$html = wp_kses_post( nl2br( esc_html( $body ) ) );
-		return $html;
+		return nl2br( esc_html( $body ) );
 	}
 
 	/**

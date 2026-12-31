@@ -21,9 +21,17 @@ $cases = array(
 	array( '192.168.1.200', '192.168.1.128/25', true ),
 	array( '192.168.1.100', '192.168.1.128/25', false ),
 	array( '2001:db8::1', '2001:db8::1', true ),
+	array( '2001:DB8::1', '2001:db8:0:0::1', true ),
+	array( '2001:0db8:0000:0000:0000:0000:0000:0001', '2001:db8::1', true ),
+	array( '::ffff:1.2.3.4', '1.2.3.4', true ),
+	array( '1.2.3.4', '::ffff:1.2.3.4', true ),
+	array( '::ffff:10.0.0.1', '10.0.0.0/8', true ),
 	array( '2001:db8::1', '2001:db8::/32', true ),
 	array( '2001:db9::1', '2001:db8::/32', false ),
 	array( '203.0.113.5', 'not-an-ip/24', false ),
+	array( '203.0.113.5', '203.0.113.5/99', false ),
+	array( '203.0.113.5', '203.0.113.5/33', false ),
+	array( '2001:db8::1', '2001:db8::1/129', false ),
 );
 
 foreach ( $cases as list( $ip, $entry, $expected ) ) {
@@ -64,6 +72,13 @@ $reliable_cases = array(
 	array( 'spoof from non-proxy', array( 'REMOTE_ADDR' => '198.51.100.9', 'HTTP_X_REAL_IP' => '1.2.3.4' ), 'X-Real-IP', array( '203.0.113.7' ), false ),
 	array( 'spoof with empty proxy list', array( 'REMOTE_ADDR' => '198.51.100.9', 'HTTP_TRUE_CLIENT_IP' => '1.2.3.4' ), 'CF-Connecting-IP', array(), false ),
 	array( 'invalid REMOTE_ADDR', array( 'REMOTE_ADDR' => 'garbage', 'HTTP_CF_CONNECTING_IP' => '1.2.3.4' ), 'CF-Connecting-IP', array( 'garbage' ), false ),
+	// Configured header missing even though another forwarding header arrived from a trusted proxy.
+	array( 'configured header absent, other present', array( 'REMOTE_ADDR' => '203.0.113.7', 'HTTP_X_FORWARDED_FOR' => '198.51.100.9' ), 'X-Real-IP', array( '203.0.113.7' ), false ),
+	array( 'configured header absent from trusted proxy', array( 'REMOTE_ADDR' => '203.0.113.7' ), 'X-Real-IP', array( '203.0.113.7' ), false ),
+	array( 'configured header has only proxy IP', array( 'REMOTE_ADDR' => '203.0.113.7', 'HTTP_X_REAL_IP' => '203.0.113.7' ), 'X-Real-IP', array( '203.0.113.7' ), false ),
+	array( 'configured header has garbage', array( 'REMOTE_ADDR' => '203.0.113.7', 'HTTP_X_REAL_IP' => 'not-an-ip' ), 'X-Real-IP', array( '203.0.113.7' ), false ),
+	array( 'custom configured header valid', array( 'REMOTE_ADDR' => '10.0.0.5', 'HTTP_X_CUSTOM_IP' => '198.51.100.9' ), 'X-Custom-IP', array( '10.0.0.0/8' ), true ),
+	array( 'ipv4-mapped proxy and client', array( 'REMOTE_ADDR' => '::ffff:203.0.113.7', 'HTTP_CF_CONNECTING_IP' => '::ffff:198.51.100.9' ), 'CF-Connecting-IP', array( '203.0.113.7' ), true ),
 );
 foreach ( $reliable_cases as list( $label, $server, $header, $proxies, $expected ) ) {
 	$actual = ADC_Security_Ip::evaluate_client_ip_reliability( $server, $header, $proxies );
@@ -83,7 +98,11 @@ $normalize_cases = array(
 	array( '0.0.0.0/0', '0.0.0.0/0' ),
 	array( '203.0.113.5/32', '203.0.113.5/32' ),
 	array( '2001:db8::1', '2001:db8::1' ),
+	array( '2001:DB8:0:0::1', '2001:db8::1' ),
+	array( '::ffff:1.2.3.4', '1.2.3.4' ),
+	array( '::ffff:0102:0304', '1.2.3.4' ),
 	array( '2001:db8::/32', '2001:db8::/32' ),
+	array( '2001:0DB8:0000::/32', '2001:db8::/32' ),
 	array( '::/0', '::/0' ),
 	array( '::1/128', '::1/128' ),
 	array( '1.2.3.4/33', false ),
@@ -209,10 +228,51 @@ foreach ( $option_cases as list( $fn, $ip, $expected ) ) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// bucket_id() (IPv4 unchanged, IPv4-mapped unwrapped, IPv6 -> canonical /64).
+// ---------------------------------------------------------------------------
+
+$bucket_cases = array(
+	array( '203.0.113.5', '203.0.113.5' ),
+	array( '  203.0.113.5  ', '203.0.113.5' ),
+	array( '::ffff:1.2.3.4', '1.2.3.4' ),
+	array( '::ffff:0102:0304', '1.2.3.4' ),
+	array( '2001:db8:abcd:1234:5678:9abc:def0:1', '2001:db8:abcd:1234::/64' ),
+	array( '2001:DB8:ABCD:1234::9999', '2001:db8:abcd:1234::/64' ),
+	array( '2001:db8:abcd:1235::1', '2001:db8:abcd:1235::/64' ),
+	array( '::1', '::/64' ),
+	array( '', '' ),
+	array( 'not-an-ip', '' ),
+	array( '203.0.113.0/24', '' ),
+	array( null, '' ),
+);
+foreach ( $bucket_cases as list( $input, $expected ) ) {
+	$actual = ADC_Security_Ip::bucket_id( $input );
+	if ( $actual !== $expected ) {
+		$fail( sprintf( 'bucket_id(%s) expected "%s", got "%s".', var_export( $input, true ), $expected, $actual ) );
+	}
+}
+
 // Non-array option value must not fatal and must match nothing.
 $adc_test_options = array( 'adc_security_options' => 'corrupt' );
 if ( ADC_Security_Ip::is_allowlisted( '203.0.113.5' ) || ADC_Security_Ip::is_denylisted( '203.0.113.5' ) ) {
 	$fail( 'Non-array adc_security_options must match nothing.' );
+}
+
+// get_client_ip() canonicalises IPv6 and unwraps IPv4-mapped IPv6.
+if ( ! function_exists( 'wp_unslash' ) ) {
+	function wp_unslash( $value ) {
+		return is_string( $value ) ? stripslashes( $value ) : $value;
+	}
+}
+$adc_test_options = array( 'adc_security_options' => array() );
+$_SERVER['REMOTE_ADDR'] = '2001:DB8:0:0::1';
+if ( '2001:db8::1' !== ADC_Security_Ip::get_client_ip() ) {
+	$fail( 'get_client_ip() must canonicalise IPv6.' );
+}
+$_SERVER['REMOTE_ADDR'] = '::ffff:1.2.3.4';
+if ( '1.2.3.4' !== ADC_Security_Ip::get_client_ip() ) {
+	$fail( 'get_client_ip() must unwrap IPv4-mapped IPv6 to IPv4.' );
 }
 
 fwrite( STDOUT, "IP helper tests passed.\n" );

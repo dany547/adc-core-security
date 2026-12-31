@@ -322,9 +322,9 @@ class ADC_Security_Help {
 			'disable_xmlrpc'         => array(
 				'title'   => __( 'Disable XML-RPC', 'adc-security' ),
 				'verdict' => array( 'care', __( 'Safe for most sites. Check the list below first.', 'adc-security' ) ),
-				'what'    => __( 'XML-RPC is an old way for outside programs to talk to WordPress. Today it is mostly used by attackers, who can test hundreds of passwords in a single request.', 'adc-security' ),
+				'what'    => __( 'XML-RPC is an old way for outside programs to talk to WordPress. Today it is mostly used by attackers, who can test hundreds of passwords in a single request. Turning it off also stops pingbacks, which use the same endpoint.', 'adc-security' ),
 				'when'    => __( 'When you do not use the services below. Most sites built in the last few years do not.', 'adc-security' ),
-				'risk'    => __( 'Stops working: the official WordPress mobile app on older setups, Jetpack, some desktop blogging tools and some "post by email" or remote publishing services. Turn it off again and save if one of them stops connecting.', 'adc-security' ),
+				'risk'    => __( 'Stops working: the official WordPress mobile app on older setups, Jetpack, some desktop blogging tools and some "post by email" or remote publishing services. Pingbacks stop as well. Turn it off again and save if one of them stops connecting.', 'adc-security' ),
 			),
 			'disable_file_editor'    => array(
 				'title'   => __( 'Disable file editor', 'adc-security' ),
@@ -385,8 +385,8 @@ class ADC_Security_Help {
 			'prevent_user_enumeration' => array(
 				'title'   => __( 'Prevent user enumeration', 'adc-security' ),
 				'verdict' => array( 'safe', __( 'Safe for most sites.', 'adc-security' ) ),
-				'what'    => __( 'WordPress lets anyone discover usernames, for example by visiting yoursite.com/?author=1. Attackers collect them so they only have to guess the password. This hides usernames from those places.', 'adc-security' ),
-				'risk'    => __( 'Public author pages (yoursite.com/author/name) and author sitemaps from some SEO plugins stop working. Turn it off if your site shows author archives.', 'adc-security' ),
+				'what'    => __( 'WordPress lets anyone discover usernames, for example by visiting yoursite.com/?author=1 or yoursite.com/?author_name=admin. Attackers collect them so they only have to guess the password. This blocks those author query parameters and the REST users endpoints.', 'adc-security' ),
+				'risk'    => __( 'Public author pages (yoursite.com/author/name) stay available. Author sitemaps from some SEO plugins may be affected; turn it off if your site relies on them.', 'adc-security' ),
 			),
 			'disable_pingbacks'      => array(
 				'title'   => __( 'Turn off pingbacks', 'adc-security' ),
@@ -415,9 +415,9 @@ class ADC_Security_Help {
 			'security_keys'          => array(
 				'title'   => __( 'Security keys', 'adc-security' ),
 				'verdict' => array( 'care', __( 'Logs everyone out, including you.', 'adc-security' ) ),
-				'what'    => __( 'Security keys (also called salts) are long secret values in wp-config.php that WordPress uses to sign login cookies. New keys make every existing login cookie invalid.', 'adc-security' ),
+				'what'    => __( 'Security keys (also called salts) are long secret values in wp-config.php that WordPress uses to sign login cookies. New keys are generated on this server and make every existing login cookie invalid. Two-factor authentication keeps working.', 'adc-security' ),
 				'when'    => __( 'After a suspected break-in, after an administrator leaves, or if the keys were never changed from a default install.', 'adc-security' ),
-				'risk'    => __( 'Everyone, including you, has to log in again. The plugin backs up the old keys first; Restore puts them back. wp-config.php must be writable for this to work.', 'adc-security' ),
+				'risk'    => __( 'Everyone, including you, has to log in again. Two-factor authentication keeps working, so you do not need to set it up again. The plugin backs up the old keys first; Restore puts them back. wp-config.php must be writable for this to work.', 'adc-security' ),
 			),
 
 			/* ---------- Firewall ---------- */
@@ -451,7 +451,7 @@ class ADC_Security_Help {
 			),
 			'file_integrity'         => array(
 				'title' => __( 'File integrity scan', 'adc-security' ),
-				'what'  => __( 'Once a week, compares the files of WordPress and your WordPress.org plugins and themes with the official copies, and looks for program files hidden in the uploads folder, where only images and documents belong.', 'adc-security' ),
+				'what'  => __( 'Once a week, compares the files of WordPress and your WordPress.org plugins with the official copies, looks for unknown program files inside WordPress itself, and looks for program files hidden in the uploads folder, where only images and documents belong.', 'adc-security' ),
 				'when'  => __( 'A finding means a file differs from the original or is in a place it should not be. If you did not change it on purpose, reinstall that plugin or WordPress from Dashboard, Updates, and ask a developer to look at unknown files in uploads.', 'adc-security' ),
 			),
 			'component_health'       => array(

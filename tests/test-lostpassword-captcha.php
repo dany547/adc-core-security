@@ -32,8 +32,9 @@ function set_transient( $key, $value, $ttl = 0 ) {
 	return true;
 }
 function delete_transient( $key ) {
+	$existed = isset( $GLOBALS['test_state']['transients'][ $key ] );
 	unset( $GLOBALS['test_state']['transients'][ $key ] );
-	return true;
+	return $existed && empty( $GLOBALS['test_state']['lost_delete_race'] );
 }
 function add_action( $hook, $callback, $priority = 10, $args = 1 ) {
 	$GLOBALS['test_state']['hooks'][ $hook ][] = array( $callback, $priority, $args );
@@ -45,7 +46,13 @@ function wp_unslash( $value ) {
 	return is_string( $value ) ? stripslashes( $value ) : $value;
 }
 function sanitize_text_field( $value ) {
-	return trim( (string) $value );
+	return trim( $value );
+}
+function wp_rand( $min, $max ) {
+	return 4;
+}
+function wp_salt( $scheme = 'auth' ) {
+	return 'test-only-salt';
 }
 function is_wp_error( $thing ) {
 	return $thing instanceof WP_Error;
@@ -55,7 +62,8 @@ function esc_attr( $value ) {
 }
 function wp_enqueue_script() {}
 function wp_generate_password( $length = 12, $special = true ) {
-	return str_repeat( 'a', (int) $length );
+	static $sequence = 0;
+	return str_pad( (string) ++$sequence, $length, 'x' );
 }
 
 class WP_Error {
@@ -128,23 +136,48 @@ $errors = new WP_Error();
 $captcha->validate_math_lostpassword( $errors );
 $check( 'missing math captcha blocks', in_array( 'captcha_error', $errors->get_error_codes(), true ) );
 
-set_transient( 'adc_math_captcha_token1', 7, 300 );
-$_POST  = array(
-	'adc_math_captcha' => '7',
-	'adc_math_token'   => 'token1',
+$challenge = $captcha->create_math_challenge();
+$_POST     = array(
+	'adc_math_captcha' => '8',
+	'adc_math_token'   => $challenge['token'],
 );
 $errors = new WP_Error();
 $captcha->validate_math_lostpassword( $errors );
 $check( 'correct math captcha passes', array() === $errors->errors );
 
-set_transient( 'adc_math_captcha_token2', 7, 300 );
-$_POST  = array(
-	'adc_math_captcha' => '1',
-	'adc_math_token'   => 'token2',
-);
 $errors = new WP_Error();
 $captcha->validate_math_lostpassword( $errors );
-$check( 'wrong math captcha blocks', in_array( 'captcha_error', $errors->get_error_codes(), true ) );
+$check( 'previously used math captcha blocks', 'captcha_error' === $errors->get_error_code() );
+
+$challenge = $captcha->create_math_challenge();
+$token     = $challenge['token'];
+$altered   = substr( $token, 0, -1 ) . ( '0' === substr( $token, -1 ) ? '1' : '0' );
+$check( 'unsigned and tampered math tokens are rejected without consuming the valid token',
+	! $captcha->check_math_answer( substr( $token, 0, 32 ), '8' ) &&
+	! $captcha->check_math_answer( $altered, '8' ) &&
+	$captcha->check_math_answer( $token, '8' )
+);
+
+$challenge = $captcha->create_math_challenge();
+$key       = 'adc_math_captcha_' . substr( $challenge['token'], 0, 32 );
+$ttl = ( $GLOBALS['test_state']['transients'][ $key ]['expires'] ?? 0 ) - time();
+$check( 'math challenge expires in five minutes', $ttl >= 295 && $ttl <= 300 );
+$GLOBALS['test_state']['transients'][ $key ]['expires'] = time() - 1;
+$check( 'expired math challenge is rejected', ! $captcha->check_math_answer( $challenge['token'], '8' ) );
+
+$challenge = $captcha->create_math_challenge();
+$GLOBALS['test_state']['lost_delete_race'] = true;
+$_POST['adc_math_token'] = $challenge['token'];
+$errors = new WP_Error();
+$captcha->validate_math_lostpassword( $errors );
+$check( 'correct math answer cannot pass if another request claimed the challenge', 'captcha_error' === $errors->get_error_code() );
+$GLOBALS['test_state']['lost_delete_race'] = false;
+
+$challenge = $captcha->create_math_challenge();
+$_POST     = array( 'adc_math_captcha' => '1', 'adc_math_token' => $challenge['token'] );
+$errors    = new WP_Error();
+$captcha->validate_math_lostpassword( $errors );
+$check( 'wrong math captcha blocks and consumes the challenge', 'captcha_error' === $errors->get_error_code() && ! $captcha->check_math_answer( $challenge['token'], '8' ) );
 
 if ( $failures > 0 ) {
 	fwrite( STDERR, $failures . " check(s) failed.\n" );

@@ -71,8 +71,8 @@ class ADC_Security_Shapes_Captcha {
 	 */
 	public function register() {
 		add_action( 'login_enqueue_scripts', array( $this, 'enqueue_assets' ) );
-		add_action( 'wp_enqueue_scripts', array( $this, 'maybe_enqueue_woo_lostpassword' ) );
 		add_action( 'login_form', array( $this, 'render_login' ) );
+		add_action( 'woocommerce_login_form', array( $this, 'render_login' ) );
 		add_action( 'lostpassword_form', array( $this, 'render_lostpassword' ) );
 		add_action( 'woocommerce_lostpassword_form', array( $this, 'render_lostpassword' ) );
 		add_filter( 'authenticate', array( $this, 'validate_login' ), 20, 3 );
@@ -176,19 +176,6 @@ class ADC_Security_Shapes_Captcha {
 	}
 
 	/**
-	 * WooCommerce lost-password page: enqueue assets only there.
-	 */
-	public function maybe_enqueue_woo_lostpassword() {
-		if ( ! function_exists( 'is_account_page' ) || ! is_account_page() ) {
-			return;
-		}
-		if ( function_exists( 'is_wc_endpoint_url' ) && ! is_wc_endpoint_url( 'lost-password' ) ) {
-			return;
-		}
-		$this->enqueue_assets();
-	}
-
-	/**
 	 * Client configuration passed to the script.
 	 *
 	 * @return array
@@ -246,6 +233,10 @@ class ADC_Security_Shapes_Captcha {
 
 		if ( $result['ok'] ) {
 			wp_send_json_success( $result['body'], 200 );
+			return;
+		}
+		if ( 429 === $result['status'] && isset( $result['body']['retry_after'] ) && ! headers_sent() ) {
+			header( 'Retry-After: ' . (int) $result['body']['retry_after'] );
 		}
 		wp_send_json_error( $result['body'], $result['status'] );
 	}
@@ -300,7 +291,7 @@ class ADC_Security_Shapes_Captcha {
 				$allowed = ADC_Security_Rate_Limit::consume_token( 'shapes_fb', $ip, $rate, $refill );
 				$object  = 'shapes_fallback';
 			} else {
-				if ( get_transient( self::TRANSIENT_PREFIX . 'block_' . md5( $ip ) ) ) {
+				if ( get_transient( $this->block_key( $ip ) ) ) {
 					self::log_event( 'rate_limited', 'shapes_challenge', $ip, self::severity_warning() );
 					return array(
 						'ok'     => false,
@@ -455,10 +446,11 @@ class ADC_Security_Shapes_Captcha {
 	 * @return true|WP_Error|null Null when the form has no captcha to check.
 	 */
 	public function check_submission( $ctx ) {
-		$post = wp_unslash( $_POST ); // phpcs:ignore WordPress.Security.NonceVerification.Missing -- the captcha token is the check.
-		if ( ! is_array( $post ) ) {
-			$post = array();
+		if ( 'login' === $ctx && ! ADC_Security_Captcha::is_login_form_submission( $_POST ) ) {
+			return null;
 		}
+
+		$post = wp_unslash( $_POST ); // phpcs:ignore WordPress.Security.NonceVerification.Missing -- the captcha token is the check.
 
 		if ( isset( $post['adc_shapes_token'] ) ) {
 			return $this->check_shapes_submission( $ctx, $post );
@@ -466,10 +458,6 @@ class ADC_Security_Shapes_Captcha {
 
 		if ( isset( $post['adc_math_token'] ) && $this->fallback_enabled() ) {
 			return $this->check_fallback_submission( $post );
-		}
-
-		if ( 'login' === $ctx && ! isset( $post['log'] ) ) {
-			return null;
 		}
 
 		return $this->error( 'missing' );
@@ -483,16 +471,15 @@ class ADC_Security_Shapes_Captcha {
 	 * @return true|WP_Error
 	 */
 	private function check_shapes_submission( $ctx, array $post ) {
-		$token = sanitize_text_field( (string) $post['adc_shapes_token'] );
-		if ( ! preg_match( '/^[A-Za-z0-9]{32}$/', $token ) ) {
+		$token = $post['adc_shapes_token'];
+		if ( ! is_string( $token ) || ! preg_match( '/\A[A-Za-z0-9]{32}\z/', $token ) ) {
 			return $this->shapes_failure();
 		}
 
 		$key    = self::TRANSIENT_PREFIX . $token;
 		$stored = get_transient( $key );
-		delete_transient( $key );
 
-		if ( false === $stored || ! is_array( $stored ) || ! isset( $stored['expires'] ) ) {
+		if ( false === $stored || ! delete_transient( $key ) || ! is_array( $stored ) || ! isset( $stored['expires'] ) ) {
 			return $this->error( 'expired' );
 		}
 		if ( microtime( true ) > (float) $stored['expires'] ) {
@@ -502,8 +489,8 @@ class ADC_Security_Shapes_Captcha {
 			return $this->shapes_failure();
 		}
 
-		$raw = isset( $post['adc_shapes_answer'] ) ? (string) $post['adc_shapes_answer'] : '';
-		if ( strlen( $raw ) > self::MAX_ANSWER_BYTES ) {
+		$raw = $post['adc_shapes_answer'] ?? '';
+		if ( ! is_string( $raw ) || strlen( $raw ) > self::MAX_ANSWER_BYTES ) {
 			return $this->shapes_failure();
 		}
 
@@ -531,7 +518,7 @@ class ADC_Security_Shapes_Captcha {
 		$ip = $this->client_ip();
 		if ( '' !== $ip && ! ADC_Security_Ip::is_allowlisted( $ip ) ) {
 			if ( ! ADC_Security_Rate_Limit::consume_token( 'shapes_fail', $ip, self::FAIL_BUCKET[0], self::FAIL_BUCKET[1] ) ) {
-				set_transient( self::TRANSIENT_PREFIX . 'block_' . md5( $ip ), 1, self::BLOCK_SECONDS );
+				set_transient( $this->block_key( $ip ), 1, self::BLOCK_SECONDS );
 			}
 		}
 		return $this->error( 'wrong' );
@@ -554,8 +541,8 @@ class ADC_Security_Shapes_Captcha {
 			}
 		}
 
-		$token  = sanitize_text_field( (string) $post['adc_math_token'] );
-		$answer = isset( $post['adc_math_captcha'] ) ? (string) $post['adc_math_captcha'] : '';
+		$token  = $post['adc_math_token'];
+		$answer = $post['adc_math_captcha'] ?? '';
 
 		if ( $this->captcha->check_math_answer( $token, $answer ) ) {
 			return true;
@@ -627,6 +614,17 @@ class ADC_Security_Shapes_Captcha {
 	 */
 	private function client_ip() {
 		return ADC_Security_Ip::get_client_ip();
+	}
+
+	/**
+	 * Use the same IP bucket as the shared rate limiter for failure blocks.
+	 *
+	 * @param string $ip Client IP.
+	 * @return string
+	 */
+	private function block_key( $ip ) {
+		$bucket = method_exists( 'ADC_Security_Ip', 'bucket_id' ) ? ADC_Security_Ip::bucket_id( $ip ) : $ip;
+		return self::TRANSIENT_PREFIX . 'block_' . md5( '' === $bucket ? $ip : $bucket );
 	}
 
 	/**

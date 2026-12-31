@@ -6,18 +6,119 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  php-lint:
+    name: PHP Syntax (PHP ${{ matrix.php }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up PHP ${{ matrix.php }}
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          tools: none
+
+      - name: Lint all PHP files
+        run: |
+          errors=0
+          while IFS= read -r -d '' file; do
+            if ! php -l "$file" > /dev/null 2>&1; then
+              php -l "$file"
+              errors=$((errors + 1))
+            fi
+          done < <(find . -name '*.php' -not -path './vendor/*' -print0)
+          if [ "$errors" -gt 0 ]; then
+            echo "::error::$errors file(s) failed syntax check"
+            exit 1
+          fi
+          echo "All PHP files passed syntax check."
+
+  tests:
+    name: Unit Tests (PHP ${{ matrix.php }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['7.4', '8.4']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up PHP ${{ matrix.php }}
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: gd
+          tools: none
+
+      - name: Run all PHP tests
+        run: |
+          shopt -s nullglob
+          test_files=(tests/test-*.php)
+          if [ "${#test_files[@]}" -eq 0 ]; then
+            echo "::error::No test files found matching tests/test-*.php"
+            exit 1
+          fi
+          failed=0
+          for test_file in "${test_files[@]}"; do
+            echo "=== Running $test_file ==="
+            if ! php "$test_file"; then
+              echo "::error file=$test_file::Test failed: $test_file"
+              failed=$((failed + 1))
+            fi
+          done
+          if [ "$failed" -gt 0 ]; then
+            echo "::error::$failed test file(s) failed"
+            exit 1
+          fi
+          echo "All ${#test_files[@]} test files passed."
+
+  release:
+    needs: [php-lint, tests]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Check out release tag
         uses: actions/checkout@v4
 
+      - name: Verify tag matches plugin version
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          HEADER_VERSION=$(grep -oP 'Version:\s*\K[0-9]+\.[0-9]+\.[0-9]+' adc-security.php)
+          CONSTANT_VERSION=$(grep -oP "define\(\s*'ADC_SECURITY_VERSION',\s*'\K[0-9]+\.[0-9]+\.[0-9]+" adc-security.php)
+
+          echo "Tag:           $TAG_VERSION"
+          echo "Plugin header: $HEADER_VERSION"
+          echo "PHP constant:  $CONSTANT_VERSION"
+
+          if [ -z "$TAG_VERSION" ] || [ "$HEADER_VERSION" != "$CONSTANT_VERSION" ] || [ "$TAG_VERSION" != "$HEADER_VERSION" ]; then
+            echo "::error::Tag version ($TAG_VERSION) must match plugin header ($HEADER_VERSION) and constant ($CONSTANT_VERSION)"
+            exit 1
+          fi
+
       - name: Build WordPress plugin archive
         run: git archive --format=zip --prefix=adc-security/ --output=adc-security.zip HEAD
+
+      - name: Verify release archive contents
+        run: |
+          entries=$(unzip -Z1 adc-security.zip)
+          if ! printf '%s\n' "$entries" | grep -qx 'adc-security/adc-security.php'; then
+            echo "::error::Archive is missing adc-security/adc-security.php"
+            exit 1
+          fi
+          if printf '%s\n' "$entries" | grep -q '^adc-security/tests/'; then
+            echo "::error::Archive must not include tests/"
+            exit 1
+          fi
+          echo "Release archive verified."
 
       - name: Generate SHA-256 checksum
         run: sha256sum adc-security.zip > adc-security.zip.sha256

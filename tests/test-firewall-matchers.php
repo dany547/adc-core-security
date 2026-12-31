@@ -98,4 +98,34 @@ $assert(
 	'Bracket-notation author__not_in must match.'
 );
 
-echo 'Virtual patch tests passed.' . PHP_EOL;
+// -------------------------------------------------------------------------
+// Probe path stripping for subdirectory installs
+// -------------------------------------------------------------------------
+
+$assert(
+	'/.env' === ADC_Security_Firewall_Matchers::normalize_probe_path( '/blog/.env', '/blog' ),
+	'Subdirectory home path must be stripped before probe matching.'
+);
+$assert(
+	ADC_Security_Firewall_Matchers::is_probe_path( '/blog/.env', '/blog/' ),
+	'/blog/.env must match as a probe path when home path is /blog/.'
+);
+$assert(
+	! ADC_Security_Firewall_Matchers::is_probe_path( '/blogger/.env', '/blog' ),
+	'Partial directory prefix must not be stripped.'
+);
+
+// -------------------------------------------------------------------------
+// Comment shortcode C-style escapes (GHSA-cr2m-2j4r-3v3x)
+// -------------------------------------------------------------------------
+
+$assert( '\x3c' === ADC_Security_Firewall_Matchers::find_shortcode_escape( '[caption id="\x3cimg"]hi[/caption]' ), 'Hex < escape must match.' );
+$assert( '\X3E' === ADC_Security_Firewall_Matchers::find_shortcode_escape( '[caption id="\X3E"]' ), 'Uppercase hex > escape must match.' );
+$assert( '\x0022' === ADC_Security_Firewall_Matchers::find_shortcode_escape( '[caption id="\x0022"]' ), 'Leading-zero hex quote escape must match.' );
+$assert( '\074' === ADC_Security_Firewall_Matchers::find_shortcode_escape( '[caption id="\074"]' ), 'Octal < escape must match.' );
+$assert( '\0047' === ADC_Security_Firewall_Matchers::find_shortcode_escape( '[caption id="\0047"]' ), 'Leading-zero octal single-quote escape must match.' );
+$assert( null === ADC_Security_Firewall_Matchers::find_shortcode_escape( '[caption id="\\\\x3c"]' ), 'Escaped backslash before x3c must not match.' );
+$assert( '\x3c' === ADC_Security_Firewall_Matchers::find_shortcode_escape( '[caption id="\\\\\\x3c"]' ), 'Escaped backslash followed by hex escape must match.' );
+$assert( null === ADC_Security_Firewall_Matchers::find_shortcode_escape( '[caption id="\741"]' ), '3-digit octal \741 does not decode to < and must not match.' );
+
+echo 'Firewall matcher tests passed.' . PHP_EOL;

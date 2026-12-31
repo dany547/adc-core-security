@@ -158,6 +158,13 @@ class ADC_Security_Hardening {
 	private $csp;
 
 	/**
+	 * Security header names already handled in this request.
+	 *
+	 * @var array<string,bool>
+	 */
+	private $sent_security_headers = array();
+
+	/**
 	 * Constructor.
 	 */
 	public function __construct( $csp = null ) {
@@ -273,6 +280,35 @@ class ADC_Security_Hardening {
 	 */
 	private function init_disable_xmlrpc() {
 		add_filter( 'xmlrpc_enabled', '__return_false' );
+		add_filter( 'xmlrpc_methods', array( $this, 'disable_xmlrpc_methods' ), PHP_INT_MAX );
+		add_action( 'init', array( $this, 'block_xmlrpc_requests' ), 0 );
+		add_filter( 'wp_headers', array( $this, 'remove_pingback_header' ) );
+		remove_action( 'wp_head', 'rsd_link' );
+		remove_action( 'wp_head', 'wlwmanifest_link' );
+	}
+
+	/**
+	 * Return an empty XML-RPC method list so no registered method can run.
+	 *
+	 * @param array $methods Registered XML-RPC methods.
+	 * @return array
+	 */
+	public function disable_xmlrpc_methods( $methods ) {
+		return array();
+	}
+
+	/**
+	 * Refuse XML-RPC requests before the IXR server is instantiated.
+	 */
+	public function block_xmlrpc_requests() {
+		if ( ! defined( 'XMLRPC_REQUEST' ) || ! XMLRPC_REQUEST ) {
+			return;
+		}
+
+		// The XML-RPC wp_die() handler sends no status by itself this early.
+		status_header( 403 );
+		nocache_headers();
+		wp_die( esc_html__( 'XML-RPC is disabled.', 'adc-security' ), '', array( 'response' => 403 ) );
 	}
 
 	// -------------------------------------------------------------------------
@@ -316,42 +352,97 @@ class ADC_Security_Hardening {
 	 */
 	private function init_security_headers() {
 		add_action( 'send_headers', function() {
-			if ( $this->is_security_header_enabled( 'content_type_options' ) ) {
-				header( 'X-Content-Type-Options: nosniff' );
+			$this->send_security_headers( true );
+		} );
+		add_action( 'login_init', function() {
+			$this->send_security_headers( false );
+		}, 20 );
+		add_action( 'admin_init', function() {
+			if ( wp_doing_ajax() && headers_sent() ) {
+				return;
 			}
-			if ( $this->is_security_header_enabled( 'frame_options' ) ) {
-				header( 'X-Frame-Options: SAMEORIGIN' );
-			}
-			if ( $this->is_security_header_enabled( 'xss_protection' ) ) {
-				header( 'X-XSS-Protection: 1; mode=block' );
-			}
-			if ( $this->is_security_header_enabled( 'referrer_policy' ) ) {
-				header( 'Referrer-Policy: ' . $this->get_referrer_policy_value() );
-			}
-
-			// CSP is controlled by csp_mode (off|standard|custom), not by a checkbox.
-			$this->send_csp_header();
-
-			if ( $this->is_security_header_enabled( 'permissions_policy' ) ) {
-				header( 'Permissions-Policy: ' . $this->get_permissions_policy_value() );
-			}
-
-			// HSTS: only send when HTTPS is active to avoid issues on HTTP-only sites.
-			if ( $this->is_security_header_enabled( 'hsts' ) && is_ssl() ) {
-				header( 'Strict-Transport-Security: ' . $this->get_hsts_value() );
-			}
-		});
+			$this->send_security_headers( false );
+		}, 20 );
+		add_filter( 'rest_pre_serve_request', function( $served ) {
+			$this->send_security_headers( false );
+			return $served;
+		} );
 	}
 
 	/**
-	 * Emit the Content-Security-Policy (or Report-Only) header for the configured mode.
+	 * Build the enabled security headers for a request context.
+	 *
+	 * @param bool $include_csp Whether to include the front-end CSP header.
+	 * @return array<string,string>
 	 */
-	private function send_csp_header() {
-		$request_uri = isset( $_SERVER['REQUEST_URI'] ) && is_string( $_SERVER['REQUEST_URI'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : '';
-		$header      = self::get_csp_header( $this->options, is_admin(), $request_uri, $this->csp );
+	private function build_security_headers( $include_csp ) {
+		$headers = array();
 
-		if ( null !== $header ) {
-			header( $header['name'] . ': ' . $header['value'] );
+		if ( $this->is_security_header_enabled( 'content_type_options' ) ) {
+			$headers['X-Content-Type-Options'] = 'nosniff';
+		}
+		if ( $this->is_security_header_enabled( 'frame_options' ) ) {
+			$headers['X-Frame-Options'] = 'SAMEORIGIN';
+		}
+		if ( $this->is_security_header_enabled( 'xss_protection' ) ) {
+			$headers['X-XSS-Protection'] = '1; mode=block';
+		}
+		if ( $this->is_security_header_enabled( 'referrer_policy' ) ) {
+			$headers['Referrer-Policy'] = $this->get_referrer_policy_value();
+		}
+
+		// CSP is controlled by csp_mode (off|standard|custom), not by a checkbox.
+		// Only the front end receives it; a CSP on wp-admin would break sites.
+		if ( $include_csp && ! is_admin() ) {
+			$request_uri = isset( $_SERVER['REQUEST_URI'] ) && is_string( $_SERVER['REQUEST_URI'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : '';
+			$csp_header  = self::get_csp_header( $this->options, is_admin(), $request_uri, $this->csp );
+			if ( null !== $csp_header ) {
+				$headers[ $csp_header['name'] ] = $csp_header['value'];
+			}
+		}
+
+		if ( $this->is_security_header_enabled( 'permissions_policy' ) ) {
+			$headers['Permissions-Policy'] = $this->get_permissions_policy_value();
+		}
+
+		// HSTS: only send when HTTPS is active to avoid issues on HTTP-only sites.
+		if ( $this->is_security_header_enabled( 'hsts' ) && is_ssl() ) {
+			$headers['Strict-Transport-Security'] = $this->get_hsts_value();
+		}
+
+		return $headers;
+	}
+
+	/**
+	 * Emit the configured security headers once per request.
+	 *
+	 * @param bool $include_csp Whether to include the front-end CSP header.
+	 */
+	private function send_security_headers( $include_csp ) {
+		if ( headers_sent() ) {
+			return;
+		}
+
+		foreach ( $this->build_security_headers( $include_csp ) as $name => $value ) {
+			$key = strtolower( $name );
+			if ( isset( $this->sent_security_headers[ $key ] ) ) {
+				continue;
+			}
+
+			$already_set = false;
+			foreach ( headers_list() as $existing ) {
+				if ( 0 === stripos( $existing, $name . ':' ) ) {
+					$already_set = true;
+					break;
+				}
+			}
+
+			$this->sent_security_headers[ $key ] = true;
+			if ( $already_set ) {
+				continue;
+			}
+
+			header( $name . ': ' . $value );
 		}
 	}
 
@@ -496,7 +587,7 @@ class ADC_Security_Hardening {
 	 * Register hooks to prevent user enumeration.
 	 */
 	private function init_user_enumeration_prevention() {
-		add_action( 'init', array( $this, 'block_author_enumeration' ), 1 );
+		add_action( 'parse_request', array( $this, 'block_author_enumeration' ), 1 );
 		add_filter( 'rest_request_before_callbacks', array( $this, 'block_rest_user_enumeration' ), 5, 3 );
 		add_filter( 'wp_sitemaps_add_provider', array( $this, 'remove_users_sitemap_provider' ), 10, 2 );
 		add_filter( 'oembed_response_data', array( $this, 'strip_oembed_author_data' ), 10, 1 );
@@ -558,10 +649,16 @@ class ADC_Security_Hardening {
 	}
 
 	/**
-	 * Redirect public author=N queries to the homepage.
+	 * Redirect public author queries to the homepage.
+	 *
+	 * Runs on parse_request, not init: "author" and "author_name" are also the
+	 * commenter name fields of wp-comments-post.php and the REST comments route,
+	 * which must keep working for logged-out visitors.
+	 *
+	 * @param WP|null $wp Current WordPress environment instance.
 	 */
-	public function block_author_enumeration() {
-		if ( is_user_logged_in() ) {
+	public function block_author_enumeration( $wp = null ) {
+		if ( is_user_logged_in() || ( is_object( $wp ) && ! empty( $wp->query_vars['rest_route'] ) ) ) {
 			return;
 		}
 
@@ -569,10 +666,39 @@ class ADC_Security_Hardening {
 			return;
 		}
 
-		if ( isset( $_GET['author'] ) && is_numeric( $_GET['author'] ) ) {
+		if ( $this->has_author_query() ) {
 			wp_safe_redirect( home_url( '/' ), 302 );
 			exit;
 		}
+	}
+
+	/**
+	 * Whether the request carries a non-empty author or author_name query value.
+	 *
+	 * @return bool
+	 */
+	private function has_author_query() {
+		foreach ( array( $_GET, $_POST ) as $source ) {
+			foreach ( array( 'author', 'author_name' ) as $key ) {
+				if ( ! isset( $source[ $key ] ) ) {
+					continue;
+				}
+
+				$value = $source[ $key ];
+				if ( is_array( $value ) ) {
+					if ( ! empty( $value ) ) {
+						return true;
+					}
+					continue;
+				}
+
+				if ( is_scalar( $value ) && '' !== trim( (string) $value ) ) {
+					return true;
+				}
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -797,7 +923,22 @@ class ADC_Security_Hardening {
 		}
 
 		$php = ADC_Security_Php_Status::assess( PHP_VERSION );
-		$ask = ADC_Security_Php_Status::STATE_EOL === $php['state'] ? 'PHP 8.2 or newer' : 'PHP ' . $php['fixed'] . ' or newer';
+
+		if ( ADC_Security_Php_Status::STATE_EOL === $php['state'] ) {
+			$message = sprintf(
+				/* translators: %s: PHP version */
+				__( 'ADC Security: this site runs PHP %s, a branch that no longer gets security fixes. A plugin cannot fix this: ask your host to upgrade to PHP 8.3 or newer.', 'adc-security' ),
+				PHP_VERSION
+			);
+		} else {
+			$message = sprintf(
+				/* translators: 1: PHP version, 2: CVE ids, 3: PHP version to ask for */
+				__( 'ADC Security: this site runs PHP %1$s, which is affected by %2$s (remote code execution without logging in). A plugin cannot fix this: ask your host to upgrade to PHP %3$s or newer. If your host backports fixes, ask them to confirm this version is patched.', 'adc-security' ),
+				PHP_VERSION,
+				ADC_Security_Php_Status::CVES,
+				$php['fixed']
+			);
+		}
 
 		$dismiss_url = wp_nonce_url(
 			admin_url( 'admin-post.php?action=adc_security_dismiss_php_notice' ),
@@ -805,15 +946,7 @@ class ADC_Security_Hardening {
 		);
 
 		echo '<div class="notice notice-error"><p>' .
-			esc_html(
-				sprintf(
-					/* translators: 1: PHP version, 2: CVE ids, 3: PHP version to ask for */
-					__( 'ADC Security: this site runs PHP %1$s, which is affected by %2$s (remote code execution without logging in). A plugin cannot fix this: ask your host to upgrade to %3$s. If your host backports fixes, ask them to confirm this version is patched.', 'adc-security' ),
-					PHP_VERSION,
-					ADC_Security_Php_Status::CVES,
-					$ask
-				)
-			) .
+			esc_html( $message ) .
 			' <a href="' . esc_url( $dismiss_url ) . '">' . esc_html__( 'Remind me in a week', 'adc-security' ) . '</a>' .
 			'</p></div>';
 	}

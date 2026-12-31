@@ -75,7 +75,17 @@ class ADC_Security_Htaccess {
 				'lines'       => array(
 					'<IfModule mod_rewrite.c>',
 					'    RewriteEngine On',
-					'    RewriteRule ^wp-content/uploads/.*\\.(?:php[0-9]?|phtml|phar)$ - [F,L,NC]',
+					'    RewriteRule ^wp-content/uploads/.*\\.(?:php[0-9]?|phtml|pht|phar)$ - [F,L,NC]',
+					'</IfModule>',
+				),
+			),
+			'disable_upgrade_php' => array(
+				'label'       => 'Disable PHP execution in upgrade directory',
+				'description' => 'Rejects PHP-like files under wp-content/upgrade, where WordPress stages core updates (CVE-2026-119977).',
+				'lines'       => array(
+					'<IfModule mod_rewrite.c>',
+					'    RewriteEngine On',
+					'    RewriteRule ^wp-content/upgrade/.*\\.(?:php[0-9]?|phtml|pht|phar)$ - [F,L,NC]',
 					'</IfModule>',
 				),
 			),
@@ -85,7 +95,7 @@ class ADC_Security_Htaccess {
 				'lines'       => array(
 					'<IfModule mod_rewrite.c>',
 					'    RewriteEngine On',
-					'    RewriteRule ^wp-includes/.*\\.(?:php[0-9]?|phtml|phar)$ - [F,L,NC]',
+					'    RewriteRule ^wp-includes/.*\\.(?:php[0-9]?|phtml|pht|phar)$ - [F,L,NC]',
 					'</IfModule>',
 				),
 			),
@@ -95,7 +105,7 @@ class ADC_Security_Htaccess {
 				'lines'       => array(
 					'<IfModule mod_rewrite.c>',
 					'    RewriteEngine On',
-					'    RewriteRule ^wp-content/cache/.*\\.(?:php[0-9]?|phtml|phar)$ - [F,L,NC]',
+					'    RewriteRule ^wp-content/cache/.*\\.(?:php[0-9]?|phtml|pht|phar)$ - [F,L,NC]',
 					'</IfModule>',
 				),
 			),
@@ -125,6 +135,36 @@ class ADC_Security_Htaccess {
 	 */
 	public static function get_rule_keys() {
 		return array_keys( self::get_rule_definitions() );
+	}
+
+	/**
+	 * Return an equivalent nginx server block snippet for copy and paste.
+	 *
+	 * Static text only; no administrator input is included.
+	 *
+	 * @return string
+	 */
+	public static function nginx_snippet(): string {
+		return <<<'NGINX'
+# Paste inside the server { } block, before the generic PHP location.
+# Block PHP execution in wp-content/uploads, wp-content/upgrade and wp-content/cache.
+location ~* /wp-content/(?:uploads|upgrade|cache)/.*\.(?:php[0-9]?|phtml|pht|phar)$ {
+    deny all;
+}
+
+# Block direct access to sensitive files and backups.
+location ~* /(?:wp-config\.php|wp-config-sample\.php|\.env|\.htaccess|\.htpasswd|readme\.html|license\.txt|composer\.json|composer\.lock|package\.json|package-lock\.json)$ {
+    deny all;
+}
+
+location ~* /(?:debug\.log|error_log|php_errorlog|wp-config\.php\..+|\.user\.ini|.+\.(?:sql(?:\.gz|\.zip)?|bak|old|orig|save|swp)|.+~)$ {
+    deny all;
+}
+
+location ~* /\.(?:git|svn)(?:/|$) {
+    deny all;
+}
+NGINX;
 	}
 
 	/**
@@ -336,26 +376,11 @@ class ADC_Security_Htaccess {
 			return true;
 		}
 
-		$state  = get_option( self::STATE_OPTION, array() );
-		$backup = get_option( self::BACKUP_OPTION, array() );
-		$current_hash = hash( 'sha256', $contents );
-
-		// Restore the exact pre-ADC file only when no external change occurred.
-		// Otherwise remove only our block and preserve the external edit.
-		if (
-			is_array( $state ) && is_array( $backup ) &&
-			isset( $state['hash'], $state['path'], $backup['path'] ) &&
-			array_key_exists( 'content', $backup ) &&
-			$path === $state['path'] && $path === $backup['path'] &&
-			hash_equals( (string) $state['hash'], $current_hash )
-		) {
-			$updated = (string) $backup['content'];
-		} else {
-			$pattern = '/' . preg_quote( self::BEGIN_MARKER, '/' ) . '\\r?\\n.*?' . preg_quote( self::END_MARKER, '/' ) . '\\r?\\n?/s';
-			$updated = preg_replace( $pattern, '', $contents, 1, $count );
-			if ( 1 !== $count || null === $updated ) {
-				return new WP_Error( 'adc_htaccess_revert_failed', 'The managed .htaccess block could not be removed safely.' );
-			}
+		// Remove only our marker block and preserve any external edits.
+		$pattern = '/' . preg_quote( self::BEGIN_MARKER, '/' ) . '\\r?\\n.*?' . preg_quote( self::END_MARKER, '/' ) . '\\r?\\n?/s';
+		$updated = preg_replace( $pattern, '', $contents, 1, $count );
+		if ( 1 !== $count || null === $updated ) {
+			return new WP_Error( 'adc_htaccess_revert_failed', 'The managed .htaccess block could not be removed safely.' );
 		}
 
 		$result = $this->write_file( $path, $updated );

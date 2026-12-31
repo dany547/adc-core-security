@@ -1,5 +1,39 @@
 # Changelog
 
+## [1.17.0] - 2026-12-31
+### Fixed
+- **File integrity scan now finishes.** It used to stay on the WordPress core step forever, so plugins and uploads were never checked and no alert was sent. Progress is saved between runs, a stuck scan from an older version restarts by itself, and the dashboard lists what was found.
+- **Errors from other plugins are visible again.** The plugin's log handler hid every uncaught error on the site, which also kept WordPress recovery mode from starting.
+- **"Allow" in the Content-Security-Policy screens** deleted all saved sources while reporting success. Sources are now kept, and success is shown only after the source is really saved. Browser reports also work with plain permalinks.
+- **Regenerating security keys keeps two-factor authentication working.** Saved 2FA secrets are re-encrypted with the new keys. Keys are now generated on your server instead of being downloaded.
+- **Administrator login emails** are now sent for accounts without 2FA too.
+- **Required 2FA for roles other than administrator** sent people to a page they could not open. They now set it up on their own profile, where the 2FA buttons no longer interfere with saving the profile.
+- **WooCommerce registration** counted every new account twice, and "Disable My Account registration" also blocked accounts created at checkout.
+- Activity log cleanup and statistics use the site's time zone. CSV exports can no longer carry spreadsheet formulas.
+- **Shape puzzle**: background lines from the board no longer run into the pieces, and PHP 8.1 or newer no longer logs a warning for every puzzle.
+- The security score no longer gives points for WooCommerce protection in Monitor Mode, HSTS without HTTPS, or Turnstile without keys.
+
+### Security
+- **Hidden login address**: closed the ways a visitor could find it, and login limits now apply to it as well.
+- **Lockout** also covers application passwords. IPv6 visitors are limited per /64 network, so changing address no longer resets a limit.
+- **WooCommerce My Account and checkout login** now use the selected captcha and honeypot.
+- **"Disable XML-RPC" really disables it**, including pingbacks: requests get a 403.
+- **User enumeration** protection also covers `?author_name=` and non-numeric values. Public author pages stay available.
+- **Security headers** are also sent on the login page, in wp-admin and for the REST API. The Content-Security-Policy stays on the front end only.
+- **Firewall**: safe mode can only be triggered by verified logged-in users, a rule in safe mode can be switched back on by hand, and several ways around the REST batch, author and page template rules are closed.
+- **WooCommerce**: paying for an existing order and adding a payment method now count towards the checkout attempt limit.
+- **Updates stop when they cannot be verified.** A release without a readable checksum is not offered or installed. Test files are no longer part of the download.
+
+### Added
+- **Firewall rule for GHSA-cr2m-2j4r-3v3x** (script injection through comments, fixed in WordPress 7.1.5 and its backports). Off by default, like the other rules.
+- **Server rule: disable PHP execution in `wp-content/upgrade`** (CVE-2026-119977, fixed in WordPress 7.1.4 and its backports). Optional, for Apache and LiteSpeed. Other servers get an nginx snippet to copy.
+- **Closed plugins**: the health scan flags active plugins that were closed on WordPress.org.
+- **PHP status** tells you when a newer security release of your PHP branch exists, and treats PHP 8.2 as end of life from 1 January 2027.
+
+### Changed
+- The file integrity scan checks WordPress core, WordPress.org plugins and uploads, and also reports unknown PHP files inside WordPress. WordPress.org publishes no checksums for themes, so themes are no longer listed as checked.
+- Admin screens are loaded only in wp-admin. Every test now runs before a release is published.
+
 ## [1.16.1] - 2026-11-10
 ### Fixed
 - **Shape puzzle can now be completed by a person**: lines used to start turned by 45 to 135 degrees, so dropping one on the outline never lined up. Lines are now drawn at their final angle and at the same size as the outline, so a line dropped on its side covers it exactly. Sides have clearly different lengths and no two are parallel, decoy spots stay away from the outline, and the rotate gesture is gone. A visitor who fails five times in a row waits two minutes before the next try.

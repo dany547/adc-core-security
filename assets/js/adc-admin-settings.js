@@ -19,6 +19,7 @@ jQuery(document).ready(function ($) {
     // --- Captcha Logic ---
     var $captchaSelect = $('select[name="adc_security_options[captcha_type]"]');
     var $turnstileRows = $('input[name="adc_security_options[turnstile_site_key]"], input[name="adc_security_options[turnstile_secret_key]"]').closest('tr');
+    var $shapesRows = $('input[name="adc_security_options[shapes_ttl]"], input[name="adc_security_options[shapes_idle_cycles]"], input[name="adc_security_options[shapes_rate_per_min]"], input[name="adc_security_options[shapes_fallback_enabled]"], input[name="adc_security_options[shapes_fallback_rate]"]').closest('tr');
 
     function toggleCaptcha() {
         var val = $captchaSelect.val();
@@ -26,6 +27,11 @@ jQuery(document).ready(function ($) {
             $turnstileRows.show();
         } else {
             $turnstileRows.hide();
+        }
+        if (val === 'shapes') {
+            $shapesRows.show();
+        } else {
+            $shapesRows.hide();
         }
     }
 

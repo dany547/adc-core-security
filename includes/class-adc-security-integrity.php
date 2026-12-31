@@ -3,16 +3,11 @@
  * ADC Security Integrity Class
  *
  * Integrity checks, all budgeted so they don't time out on shared hosting:
- *  1. Core file checksums, compared against api.wordpress.org's official
- *     list for the running WP version.
- *  2. Per-plugin and per-theme file checksums, compared against
- *     downloads.wordpress.org's official checksums for installed plugins/
- *     themes that are hosted on WordPress.org (skipped for premium/custom
- *     ones, same as they'd be skipped by any checksum-based check). This
- *     matters more than the core check in practice: most compromises land
- *     in plugin code, not core.
- *  3. A scan of wp-content/uploads for .php files and common webshell /
- *     obfuscation patterns (uploads should never contain executable PHP).
+ *  1. Core file checksums and unexpected PHP files under wp-admin and
+ *     wp-includes, compared against the official list for this WP version.
+ *  2. Installed plugin file checksums where WordPress.org publishes them.
+ *     Themes are not verified; there is no equivalent theme checksum API.
+ *  3. PHP-like files and common webshell patterns in the uploads directory.
  *
  * A full pass is kicked off weekly and processes a bounded batch of files
  * per invocation, rescheduling itself via wp_schedule_single_event() until
@@ -31,10 +26,13 @@ class ADC_Security_Integrity {
 	const TICK_HOOK       = 'adc_security_integrity_tick';
 	const STATE_OPTION    = 'adc_security_integrity_state';
 	const RESULT_OPTION   = 'adc_security_integrity_result';
-	const FILES_PER_TICK   = 150;
+	const FILES_PER_TICK   = 400;
 	const PACKAGES_PER_TICK = 5;
 	const TIME_BUDGET_SEC  = 4;
 	const CHECKSUM_CACHE_TTL = DAY_IN_SECONDS;
+	const STATE_SCHEMA = 1;
+	const MAX_FINDINGS_PER_LIST = 500;
+	const FINDING_LISTS = array( 'core_findings', 'plugin_theme_findings', 'upload_findings' );
 
 	/**
 	 * Regexes flagging common webshell / obfuscation idioms. Intentionally
@@ -90,20 +88,27 @@ class ADC_Security_Integrity {
 			)
 		);
 
-		if ( isset( $state['status'] ) && 'running' === $state['status'] ) {
-			return; // A pass is already in progress; let it finish.
+		if ( 'running' === ( $state['status'] ?? '' ) && $this->is_current_state( $state ) ) {
+			// A pass is already in progress; let it finish, even if its tick was lost.
+			$this->schedule_tick();
+			return;
 		}
 
+		global $wp_version;
 		update_option(
 			self::STATE_OPTION,
 			array(
-				'status'               => 'running',
-				'started_at'           => time(),
-				'stage'                => 'core',
-				'queue'                => array(),
-				'core_findings'        => array(),
+				'status'                => 'running',
+				'started_at'            => time(),
+				'schema'                => self::STATE_SCHEMA,
+				'stage'                 => 'core',
+				'core_version'          => $wp_version,
+				'core_offset'           => 0,
+				'core_checked'          => false,
+				'queue'                 => array(),
+				'core_findings'         => array(),
 				'plugin_theme_findings' => array(),
-				'upload_findings'      => array(),
+				'upload_findings'       => array(),
 			),
 			false
 		);
@@ -115,6 +120,14 @@ class ADC_Security_Integrity {
 		$this->schedule_tick();
 	}
 
+	private function is_current_state( array $state ) {
+		global $wp_version;
+		return self::STATE_SCHEMA === ( $state['schema'] ?? null )
+			&& isset( $state['core_offset'] )
+			&& $wp_version === ( $state['core_version'] ?? null )
+			&& ( $state['started_at'] ?? 0 ) >= time() - WEEK_IN_SECONDS;
+	}
+
 	/**
 	 * Process one bounded batch of work, then reschedule or finalize.
 	 */
@@ -124,14 +137,17 @@ class ADC_Security_Integrity {
 			return;
 		}
 
+		if ( ! $this->is_current_state( $state ) ) {
+			$this->start_scan();
+			return;
+		}
+
 		$deadline = microtime( true ) + self::TIME_BUDGET_SEC;
 
-		if ( 'core' === $state['stage'] ) {
+		if ( 'core' === $state['stage'] || 'core_added' === $state['stage'] ) {
 			$state = $this->tick_core_checksums( $state, $deadline );
 		} elseif ( 'plugins' === $state['stage'] ) {
-			$state = $this->tick_package_checksums( $state, $deadline, 'plugin' );
-		} elseif ( 'themes' === $state['stage'] ) {
-			$state = $this->tick_package_checksums( $state, $deadline, 'theme' );
+			$state = $this->tick_package_checksums( $state, $deadline );
 		} elseif ( 'uploads' === $state['stage'] ) {
 			$state = $this->tick_uploads_scan( $state, $deadline );
 		}
@@ -145,9 +161,6 @@ class ADC_Security_Integrity {
 		$this->schedule_tick();
 	}
 
-	/**
-	 * @param float $when Unix timestamp with microseconds for the next tick.
-	 */
 	private function schedule_tick() {
 		if ( ! wp_next_scheduled( self::TICK_HOOK ) ) {
 			wp_schedule_single_event( time() + 60, self::TICK_HOOK );
@@ -168,104 +181,148 @@ class ADC_Security_Integrity {
 			require_once ABSPATH . 'wp-admin/includes/update.php';
 		}
 
-		global $wp_version, $wp_local_package;
-		$locale     = isset( $wp_local_package ) ? $wp_local_package : 'en_US';
-		$checksums  = get_core_checksums( $wp_version, $locale );
+		global $wp_local_package;
+		$checksums = get_core_checksums( $state['core_version'], $wp_local_package ?? 'en_US' );
 
 		if ( ! is_array( $checksums ) || empty( $checksums ) ) {
-			// Checksums API unreachable; skip straight to the plugins stage.
 			$state['stage'] = 'plugins';
 			$state['queue'] = array();
-			return $state;
+			return $state; // Core coverage remains false, even if some files were checked.
 		}
 
-		foreach ( $checksums as $relative_path => $expected_md5 ) {
-			if ( microtime( true ) > $deadline ) {
+		if ( 'core_added' === $state['stage'] ) {
+			return $this->tick_added_core_files( $state, $checksums, $deadline );
+		}
+
+		$paths = array_keys( $checksums );
+		sort( $paths, SORT_STRING );
+		$count    = count( $paths );
+		$optional = array( 'readme.html', 'license.txt', 'wp-config-sample.php' );
+
+		// Always process at least one path, even if the request used up the budget.
+		for ( $processed = 0; $state['core_offset'] < $count && $processed < self::FILES_PER_TICK; ++$processed ) {
+			if ( $processed > 0 && microtime( true ) > $deadline ) {
 				return $state;
 			}
 
-			if ( 0 !== strpos( $relative_path, 'wp-admin/' ) && 0 !== strpos( $relative_path, 'wp-includes/' ) ) {
+			$relative_path = $paths[ $state['core_offset']++ ];
+			if ( 0 === strpos( $relative_path, 'wp-content/' ) ) {
 				continue;
 			}
 
 			$full_path = ABSPATH . $relative_path;
 			if ( ! file_exists( $full_path ) ) {
-				$state['core_findings'][] = array(
-					'path'   => $relative_path,
-					'reason' => 'missing',
-				);
-				continue;
+				if ( ! in_array( $relative_path, $optional, true ) ) {
+					$this->record_finding( $state, 'core_findings', $relative_path, 'missing' );
+				}
+			} elseif ( ! is_file( $full_path ) || @md5_file( $full_path ) !== $checksums[ $relative_path ] ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+				$this->record_finding( $state, 'core_findings', $relative_path, 'modified' );
 			}
-
-			if ( md5_file( $full_path ) !== $expected_md5 ) {
-				$state['core_findings'][] = array(
-					'path'   => $relative_path,
-					'reason' => 'modified',
-				);
-			}
-
-			unset( $checksums[ $relative_path ] );
 		}
 
-		if ( empty( $checksums ) ) {
-			$state['stage'] = 'plugins';
-			$state['queue'] = array();
+		if ( $state['core_offset'] >= $count ) {
+			$state['stage'] = 'core_added';
+			$state['queue'] = array( 'wp-includes', 'wp-admin' );
 		}
 
 		return $state;
 	}
 
+	/**
+	 * Walk core directories incrementally; don't follow directory symlinks.
+	 *
+	 * @param array $state     Current scan state.
+	 * @param array $checksums Core checksum map.
+	 * @param float $deadline  Tick deadline.
+	 * @return array Updated state.
+	 */
+	private function tick_added_core_files( array $state, array $checksums, $deadline ) {
+		for ( $processed = 0; $state['queue'] && $processed < self::FILES_PER_TICK; ++$processed ) {
+			if ( $processed > 0 && microtime( true ) > $deadline ) {
+				return $state;
+			}
+
+			$path = array_pop( $state['queue'] );
+			$full = ABSPATH . $path;
+			if ( is_dir( $full ) && ! is_link( $full ) ) {
+				$children = @scandir( $full, SCANDIR_SORT_DESCENDING ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+				if ( false === $children ) {
+					$state['core_walk_failed'] = true;
+					continue;
+				}
+				foreach ( $children as $child ) {
+					if ( '.' !== $child && '..' !== $child ) {
+						$state['queue'][] = $path . '/' . $child;
+					}
+				}
+			} elseif ( ! isset( $checksums[ $path ] ) && preg_match( '/\.php$/i', $path ) && is_file( $full ) ) {
+				$this->record_finding( $state, 'core_findings', $path, 'added' );
+			}
+		}
+
+		if ( ! $state['queue'] ) {
+			$state['stage']        = 'plugins';
+			$state['core_checked'] = empty( $state['core_walk_failed'] );
+		}
+		return $state;
+	}
+
 	// -------------------------------------------------------------------------
-	// Stage 2: per-plugin / per-theme checksums
+	// Stage 2: per-plugin checksums
 	// -------------------------------------------------------------------------
 
 	/**
-	 * @param array  $state    Current scan state.
-	 * @param float  $deadline microtime() budget to stop by.
-	 * @param string $type     'plugin' or 'theme'.
+	 * @param array $state    Current scan state.
+	 * @param float $deadline microtime() budget to stop by.
 	 * @return array Updated state.
 	 */
-	private function tick_package_checksums( array $state, $deadline, $type ) {
-		if ( empty( $state['queue'] ) && empty( $state['queue_built'] ) ) {
-			$state['queue']       = 'plugin' === $type ? $this->build_plugin_queue() : $this->build_theme_queue();
+	private function tick_package_checksums( array $state, $deadline ) {
+		if ( empty( $state['queue_built'] ) ) {
+			$state['queue']       = $this->build_plugin_queue();
 			$state['queue_built'] = true;
 		}
 
 		$processed = 0;
 		while ( ! empty( $state['queue'] ) ) {
-			if ( microtime( true ) > $deadline || $processed >= self::PACKAGES_PER_TICK ) {
+			if ( $processed >= self::PACKAGES_PER_TICK || ! $this->check_package( reset( $state['queue'] ), $state, $deadline ) ) {
 				return $state;
 			}
 
-			$item = array_shift( $state['queue'] );
-			$this->check_package( $item, $state );
+			array_shift( $state['queue'] );
 			++$processed;
 		}
 
-		$state['stage']       = 'plugin' === $type ? 'themes' : 'uploads';
+		$state['stage']       = 'uploads';
 		$state['queue_built'] = false;
 		return $state;
 	}
 
 	/**
-	 * @return array List of {type, slug, version, dir} for every installed plugin.
+	 * @return array List of {slug, version, dir, label} for installed plugins.
 	 */
 	private function build_plugin_queue() {
 		if ( ! function_exists( 'get_plugins' ) ) {
 			require_once ABSPATH . 'wp-admin/includes/plugin.php';
 		}
 
-		$queue = array();
-		foreach ( get_plugins() as $plugin_file => $data ) {
+		$queue   = array();
+		$plugins = get_plugins();
+		ksort( $plugins, SORT_STRING );
+		foreach ( $plugins as $plugin_file => $data ) {
 			if ( false === strpos( $plugin_file, '/' ) ) {
 				continue; // Single-file plugin; no reliable checksum path mapping.
 			}
 
-			$slug = strtok( $plugin_file, '/' );
-			$queue[] = array(
-				'type'    => 'plugin',
+			$slug    = strtok( $plugin_file, '/' );
+			$version = $data['Version'] ?? '';
+			$key     = $slug . '/' . $version;
+			if ( isset( $queue[ $key ] ) ) {
+				continue;
+			}
+
+			$queue[ $key ] = array(
 				'slug'    => $slug,
-				'version' => isset( $data['Version'] ) ? $data['Version'] : '',
+				'version' => $version,
 				'dir'     => trailingslashit( WP_PLUGIN_DIR ) . $slug,
 				'label'   => isset( $data['Name'] ) ? $data['Name'] : $slug,
 			);
@@ -274,41 +331,27 @@ class ADC_Security_Integrity {
 	}
 
 	/**
-	 * @return array List of {type, slug, version, dir} for every installed theme.
-	 */
-	private function build_theme_queue() {
-		$queue = array();
-		foreach ( wp_get_themes() as $slug => $theme ) {
-			$queue[] = array(
-				'type'    => 'theme',
-				'slug'    => $slug,
-				'version' => (string) $theme->get( 'Version' ),
-				'dir'     => $theme->get_stylesheet_directory(),
-				'label'   => (string) $theme->get( 'Name' ),
-			);
-		}
-		return $queue;
-	}
-
-	/**
-	 * Fetch official checksums for one plugin/theme and compare local files.
-	 * Silently skipped (no finding) if the package isn't on WordPress.org or
-	 * the checksums API doesn't have data for it — premium/custom code can't
-	 * be checked this way.
+	 * Compare a plugin against its published checksums, if available.
 	 *
-	 * @param array $item  {type, slug, version, dir, label}.
-	 * @param array $state State array, updated by reference.
+	 * @param array $item     {slug, version, dir, label}.
+	 * @param array $state    State array, updated by reference.
+	 * @param float $deadline Tick deadline.
+	 * @return bool Whether the package was processed or skipped (false means deferred).
 	 */
-	private function check_package( array $item, array &$state ) {
+	private function check_package( array $item, array &$state, $deadline ) {
+		if ( microtime( true ) > $deadline ) {
+			return false;
+		}
 		if ( '' === $item['version'] || ! is_dir( $item['dir'] ) ) {
-			return;
+			return true;
 		}
 
-		$checksums = $this->get_package_checksums( $item['type'], $item['slug'], $item['version'] );
+		$checksums = $this->get_package_checksums( $item['slug'], $item['version'] );
 		if ( ! is_array( $checksums ) || empty( $checksums ) ) {
-			return;
+			return true;
 		}
 
+		ksort( $checksums, SORT_STRING );
 		foreach ( $checksums as $relative_path => $hashes ) {
 			$full_path = trailingslashit( $item['dir'] ) . ltrim( $relative_path, '/' );
 
@@ -320,38 +363,29 @@ class ADC_Security_Integrity {
 				continue;
 			}
 
+			$path = 'plugin: ' . $item['label'] . ' — ' . $relative_path;
 			if ( ! file_exists( $full_path ) ) {
-				$state['plugin_theme_findings'][] = array(
-					'path'   => $item['type'] . ': ' . $item['label'] . ' — ' . $relative_path,
-					'reason' => 'missing',
-				);
-				continue;
-			}
-
-			if ( ! in_array( md5_file( $full_path ), $expected, true ) ) {
-				$state['plugin_theme_findings'][] = array(
-					'path'   => $item['type'] . ': ' . $item['label'] . ' — ' . $relative_path,
-					'reason' => 'modified',
-				);
+				$this->record_finding( $state, 'plugin_theme_findings', $path, 'missing' );
+			} elseif ( ! is_file( $full_path ) || ! in_array( @md5_file( $full_path ), $expected, true ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+				$this->record_finding( $state, 'plugin_theme_findings', $path, 'modified' );
 			}
 		}
+		return true;
 	}
 
 	/**
-	 * @param string $type    'plugin' or 'theme'.
-	 * @param string $slug    Plugin/theme slug.
+	 * @param string $slug    Plugin slug.
 	 * @param string $version Installed version.
 	 * @return array|null Map of relative path => {md5, sha256}, or null if unavailable.
 	 */
-	private function get_package_checksums( $type, $slug, $version ) {
-		$cache_key = 'adc_cksum_' . $type . '_' . md5( $slug . '|' . $version );
+	private function get_package_checksums( $slug, $version ) {
+		$cache_key = 'adc_cksum_plugin_' . md5( $slug . '|' . $version );
 		$cached    = get_transient( $cache_key );
 		if ( false !== $cached ) {
 			return '' === $cached ? null : $cached;
 		}
 
-		$path = 'plugin' === $type ? 'plugin-checksums' : 'theme-checksums';
-		$url  = sprintf( 'https://downloads.wordpress.org/%s/%s/%s.json', $path, rawurlencode( $slug ), rawurlencode( $version ) );
+		$url = sprintf( 'https://downloads.wordpress.org/plugin-checksums/%s/%s.json', rawurlencode( $slug ), rawurlencode( $version ) );
 
 		$response = wp_remote_get( $url, array( 'timeout' => 8 ) );
 		if ( is_wp_error( $response ) || 200 !== (int) wp_remote_retrieve_response_code( $response ) ) {
@@ -378,7 +412,7 @@ class ADC_Security_Integrity {
 	 */
 	private function tick_uploads_scan( array $state, $deadline ) {
 		if ( empty( $state['queue'] ) && empty( $state['queue_built'] ) ) {
-			$state['queue']       = $this->find_php_files_in_uploads();
+			$state['queue']       = array_reverse( $this->find_php_files_in_uploads() );
 			$state['queue_built'] = true;
 		}
 
@@ -388,7 +422,7 @@ class ADC_Security_Integrity {
 				return $state;
 			}
 
-			$path = array_shift( $state['queue'] );
+			$path = array_pop( $state['queue'] );
 			$this->scan_file_for_suspicious_content( $path, $state );
 			++$processed;
 		}
@@ -398,7 +432,7 @@ class ADC_Security_Integrity {
 	}
 
 	/**
-	 * @return string[] Absolute paths to .php files under wp-content/uploads.
+	 * @return string[] Absolute paths to PHP-like files under uploads.
 	 */
 	private function find_php_files_in_uploads() {
 		$upload_dir = wp_get_upload_dir();
@@ -411,44 +445,126 @@ class ADC_Security_Integrity {
 		try {
 			$iterator = new RecursiveIteratorIterator(
 				new RecursiveDirectoryIterator( $base, FilesystemIterator::SKIP_DOTS ),
-				RecursiveIteratorIterator::LEAVES_ONLY
+				RecursiveIteratorIterator::LEAVES_ONLY,
+				RecursiveIteratorIterator::CATCH_GET_CHILD
 			);
 			foreach ( $iterator as $file ) {
-				if ( $file->isFile() && preg_match( '/\.(php|phtml|phar)$/i', $file->getFilename() ) ) {
+				if ( $file->isFile() && preg_match( '/\.(php[3-8]?|phtml|pht|phar)$/i', $file->getFilename() ) ) {
 					$files[] = $file->getPathname();
 				}
 			}
-		} catch ( Exception $e ) {
-			return $files;
+		} catch ( UnexpectedValueException $e ) {
+			// Retain the paths found before an unreadable directory.
 		}
 
+		sort( $files, SORT_STRING );
 		return $files;
 	}
 
 	/**
 	 * @param string $path  Absolute file path.
-	 * @param array  $state State array, updated by reference via return value in caller.
+	 * @param array  $state State array, updated by reference.
 	 */
 	private function scan_file_for_suspicious_content( $path, array &$state ) {
-		$contents = @file_get_contents( $path, false, null, 0, 200000 ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
-		if ( false === $contents ) {
-			return;
-		}
-
-		foreach ( self::$suspicious_patterns as $pattern ) {
-			if ( preg_match( $pattern, $contents ) ) {
-				$state['upload_findings'][] = array(
-					'path'    => str_replace( ABSPATH, '', $path ),
-					'pattern' => $pattern,
-				);
+		$contents = @file_get_contents( $path, false, null, 0, 200001 ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+		$relative = 0 === strpos( $path, ABSPATH ) ? substr( $path, strlen( ABSPATH ) ) : $path;
+		if ( false !== $contents ) {
+			if ( 0 === strcasecmp( basename( $path ), 'index.php' ) && strlen( $contents ) <= 200000 && $this->is_empty_upload_index( $contents ) ) {
 				return;
 			}
+
+			foreach ( self::$suspicious_patterns as $pattern ) {
+				if ( preg_match( $pattern, $contents ) ) {
+					$this->record_finding( $state, 'upload_findings', $relative, $pattern );
+					return;
+				}
+			}
 		}
+
+		$this->record_finding( $state, 'upload_findings', $relative, 'php-file' );
+	}
+
+	/**
+	 * @param string $contents Complete contents of an uploads index.php.
+	 * @return bool Whether the file is a harmless directory placeholder.
+	 */
+	private function is_empty_upload_index( $contents ) {
+		if ( '' === trim( $contents ) || preg_match( '/^Silence is golden\.?$/i', trim( $contents ) ) ) {
+			return true;
+		}
+		if ( ! function_exists( 'token_get_all' ) ) {
+			return false;
+		}
+
+		foreach ( token_get_all( $contents ) as $token ) {
+			if ( ! is_array( $token ) ) {
+				return false;
+			}
+			if ( ! in_array( $token[0], array( T_OPEN_TAG, T_CLOSE_TAG, T_WHITESPACE, T_COMMENT, T_DOC_COMMENT ), true ) && ( T_INLINE_HTML !== $token[0] || '' !== trim( $token[1] ) ) ) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	// -------------------------------------------------------------------------
 	// Finalization
 	// -------------------------------------------------------------------------
+
+	/**
+	 * Store bounded details and keep a count and order-independent fingerprint
+	 * of overflow entries so changes beyond the display limit still alert.
+	 *
+	 * @param array  $state  Current scan state.
+	 * @param string $list   Finding list name.
+	 * @param string $path   Display path.
+	 * @param string $reason Finding reason or upload pattern.
+	 */
+	private function record_finding( array &$state, $list, $path, $reason ) {
+		if ( count( $state[ $list ] ) < self::MAX_FINDINGS_PER_LIST ) {
+			$state[ $list ][] = array(
+				'path' => $path,
+				'upload_findings' === $list ? 'pattern' : 'reason' => $reason,
+			);
+			return;
+		}
+
+		$state['overflow_count'] = ( $state['overflow_count'] ?? 0 ) + 1;
+		$digest                  = hash( 'sha256', serialize( array( $list, $path, $reason ) ), true );
+		$combined                = isset( $state['overflow_hash'] ) ? hex2bin( $state['overflow_hash'] ) ^ $digest : $digest;
+		$state['overflow_hash']  = bin2hex( $combined );
+	}
+
+	/**
+	 * @param array $result Stored result (or a result being finalized).
+	 * @return int Total findings, including any omitted by the detail cap.
+	 */
+	public static function count_findings( array $result ): int {
+		if ( isset( $result['total_count'] ) ) {
+			return (int) $result['total_count'];
+		}
+
+		$count = 0;
+		foreach ( self::FINDING_LISTS as $list ) {
+			$count += count( $result[ $list ] ?? array() );
+		}
+		return $count;
+	}
+
+	/**
+	 * @param array $result Scan result.
+	 * @return string Digest of the sorted path/reason tuples and any overflow.
+	 */
+	private static function findings_hash( array $result ) {
+		$entries = array();
+		foreach ( self::FINDING_LISTS as $list ) {
+			foreach ( $result[ $list ] ?? array() as $finding ) {
+				$entries[] = serialize( array( $list, $finding['path'], $finding['reason'] ?? $finding['pattern'] ) );
+			}
+		}
+		sort( $entries, SORT_STRING );
+		return hash( 'sha256', serialize( array( $entries, $result['overflow_hash'] ?? '', self::count_findings( $result ) ) ) );
+	}
 
 	/**
 	 * @param array $state Completed scan state.
@@ -459,19 +575,24 @@ class ADC_Security_Integrity {
 		$result = array(
 			'completed_at'          => time(),
 			'core_findings'         => $state['core_findings'],
-			'plugin_theme_findings' => isset( $state['plugin_theme_findings'] ) ? $state['plugin_theme_findings'] : array(),
+			'plugin_theme_findings' => $state['plugin_theme_findings'],
 			'upload_findings'       => $state['upload_findings'],
+			'core_checked'          => $state['core_checked'],
+			'themes_checked'        => false,
 		);
+
+		if ( ! empty( $state['overflow_count'] ) ) {
+			$result['total_count']   = self::count_findings( $result ) + $state['overflow_count'];
+			$result['overflow_hash'] = $state['overflow_hash'];
+		}
+		$result['findings_hash'] = self::findings_hash( $result );
 
 		update_option( self::RESULT_OPTION, $result, false );
 		update_option( self::STATE_OPTION, array( 'status' => 'idle' ), false );
 
-		$previous_count = ( isset( $previous['core_findings'] ) ? count( $previous['core_findings'] ) : 0 )
-			+ ( isset( $previous['plugin_theme_findings'] ) ? count( $previous['plugin_theme_findings'] ) : 0 )
-			+ ( isset( $previous['upload_findings'] ) ? count( $previous['upload_findings'] ) : 0 );
-		$current_count = count( $result['core_findings'] ) + count( $result['plugin_theme_findings'] ) + count( $result['upload_findings'] );
-
-		if ( $current_count > 0 && $current_count !== $previous_count ) {
+		$current_count = self::count_findings( $result );
+		$previous_hash = $previous['findings_hash'] ?? self::findings_hash( $previous );
+		if ( $result['findings_hash'] !== $previous_hash ) {
 			$this->send_alert( $result );
 		}
 
@@ -489,13 +610,17 @@ class ADC_Security_Integrity {
 	 */
 	private function send_alert( array $result ) {
 		$admin_email = get_option( 'admin_email' );
-		$count       = count( $result['core_findings'] ) + count( $result['plugin_theme_findings'] ) + count( $result['upload_findings'] );
+		$count       = self::count_findings( $result );
 
-		$message = sprintf(
-			/* translators: %d: number of findings */
-			__( 'ADC Security found %d file integrity issue(s) on your site. Review the System & Integrity dashboard card for details.', 'adc-security' ),
-			$count
-		);
+		if ( 0 === $count ) {
+			$message = __( 'The latest file integrity scan reported no findings. Review the System & Integrity dashboard card for scan coverage.', 'adc-security' );
+		} else {
+			$message = sprintf(
+				/* translators: %d: number of findings */
+				__( 'ADC Security found %d file integrity issue(s) on your site. Review the System & Integrity dashboard card for details.', 'adc-security' ),
+				$count
+			);
+		}
 
 		wp_mail( $admin_email, __( 'ADC Security: file integrity alert', 'adc-security' ), $message );
 	}
@@ -511,6 +636,8 @@ class ADC_Security_Integrity {
 				'core_findings'         => array(),
 				'plugin_theme_findings' => array(),
 				'upload_findings'       => array(),
+				'core_checked'          => false,
+				'themes_checked'        => false,
 			)
 		);
 	}

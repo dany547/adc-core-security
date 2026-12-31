@@ -90,9 +90,11 @@ foreach ( array( 4, 5, 6, 7 ) as $n ) {
 }
 
 // -----------------------------------------------------------------------------
-// 2. Pixels: the piece frame is clear, and every piece pixel lies within 3.5 lu
-//    of the ideal segment centred in its cell. 200 seeds.
+// 2. Pixels: the piece frame is clear, and every piece pixel lies close to the
+//    ideal segment centred in its cell: half the piece thickness, plus the 0.6 lu
+//    jitter the renderer adds on each axis, plus one pixel (0.5 lu) of rounding on each axis. 200 seeds.
 // -----------------------------------------------------------------------------
+$tolerance = $G::PIECE_THICK / 2 + ( 0.6 + 0.5 ) * M_SQRT2;
 for ( $seed = 1; $seed <= 200; $seed++ ) {
 	$rand = shapes_seeded_rand( 10000 + $seed );
 	$n    = 4 + $seed % 4;
@@ -143,7 +145,7 @@ for ( $seed = 1; $seed <= 200; $seed++ ) {
 				}
 				$count++;
 				$lu = array( ( $px + 0.5 ) / 2, ( $py + 0.5 ) / 2 );
-				if ( shapes_seg_dist( $lu, $P1, $P2 ) > 3.5 ) {
+				if ( shapes_seg_dist( $lu, $P1, $P2 ) > $tolerance ) {
 					ren_fail( "pixels seed=$seed piece=$idx", sprintf( 'pixel %.2f lu from the ideal segment', shapes_seg_dist( $lu, $P1, $P2 ) ) );
 					break 3;
 				}

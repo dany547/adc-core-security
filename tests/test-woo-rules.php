@@ -14,7 +14,15 @@ $fail = static function ( $message ) {
 	exit( 1 );
 };
 
-// --- email_domain -----------------------------------------------------------
+// --- normalize_email / email_domain -----------------------------------------
+
+if ( 'user@example.com' !== ADC_Security_Woo_Rules::normalize_email( '  User@Example.COM  ' ) ) {
+	$fail( 'normalize_email() must trim and lowercase the address.' );
+}
+
+if ( '' !== ADC_Security_Woo_Rules::normalize_email( '   ' ) ) {
+	$fail( 'normalize_email() must return an empty string for blank input.' );
+}
 
 if ( 'example.com' !== ADC_Security_Woo_Rules::email_domain( 'User@Example.COM' ) ) {
 	$fail( 'email_domain() must lowercase and extract the domain.' );

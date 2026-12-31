@@ -33,8 +33,9 @@ class ADC_Security_Firewall_Registry {
 	const KIND_CVE         = 'cve';
 	const KIND_GENERIC     = 'generic';
 
-	const SOURCE_NEWS     = 'https://wordpress.org/news/';
-	const SOURCE_ADVISORY = 'https://github.com/advisories/GHSA-7hp8-65ch-5whp';
+	const SOURCE_NEWS           = 'https://wordpress.org/news/';
+	const SOURCE_ADVISORY       = 'https://github.com/advisories/GHSA-7hp8-65ch-5whp';
+	const SOURCE_SHORTCODE_GHSA = 'https://github.com/WordPress/wordpress-develop/security/advisories/GHSA-cr2m-2j4r-3v3x';
 
 	/**
 	 * Rule definitions keyed by rule id. The ids match the rule keys already
@@ -118,6 +119,46 @@ class ADC_Security_Firewall_Registry {
 				),
 				'matcher'         => 'contains_traversal',
 				'sources'         => array( self::SOURCE_NEWS ),
+			),
+			'block_comment_shortcode_escape' => array(
+				'id'              => 'block_comment_shortcode_escape',
+				'kind'            => 'cve',
+				'cve'             => 'GHSA-cr2m-2j4r-3v3x',
+				'title'           => 'Comment shortcode escape (stored XSS)',
+				'summary'         => 'Shortcode attribute parsing decodes hex and octal escapes into HTML characters, allowing stored cross-site scripting through logged-out comments.',
+				'severity'        => 'high',
+				'scope'           => 'any',
+				'requires_unauth' => true,
+				'affected'        => array( '4.7.0-7.1.4' ),
+				'fixed'           => array(
+					'7.1' => '7.1.5',
+					'7.0' => '7.0.9',
+					'6.9' => '6.9.12',
+					'6.8' => '6.8.13',
+					'6.7' => '6.7.12',
+					'6.6' => '6.6.12',
+					'6.5' => '6.5.15',
+					'6.4' => '6.4.15',
+					'6.3' => '6.3.15',
+					'6.2' => '6.2.16',
+					'6.1' => '6.1.17',
+					'6.0' => '6.0.19',
+					'5.9' => '5.9.21',
+					'5.8' => '5.8.20',
+					'5.7' => '5.7.22',
+					'5.6' => '5.6.24',
+					'5.5' => '5.5.25',
+					'5.4' => '5.4.26',
+					'5.3' => '5.3.28',
+					'5.2' => '5.2.31',
+					'5.1' => '5.1.29',
+					'5.0' => '5.0.32',
+					'4.9' => '4.9.36',
+					'4.8' => '4.8.35',
+					'4.7' => '4.7.40',
+				),
+				'matcher'         => 'find_shortcode_escape',
+				'sources'         => array( self::SOURCE_NEWS, self::SOURCE_SHORTCODE_GHSA ),
 			),
 			'block_vulnerability_probes'  => array(
 				'id'              => 'block_vulnerability_probes',
@@ -257,7 +298,9 @@ class ADC_Security_Firewall_Registry {
 	/**
 	 * State of a generic rule. Generic rules apply to every WordPress version,
 	 * so they are never not_needed. When the client IP cannot be verified
-	 * behind a proxy (opts['ip_unreliable']), they only log.
+	 * behind a proxy (opts['ip_unreliable']), they only log for that request;
+	 * this downgrade protects sites behind an unconfigured CDN and is never
+	 * persisted.
 	 *
 	 * @param array $rule Generic rule definition.
 	 * @param array $opts The adc_security_firewall option array (plus ip_unreliable).
@@ -409,13 +452,14 @@ class ADC_Security_Firewall_Registry {
 	}
 
 	/**
-	 * Parse a version string into four integer parts.
+	 * Parse a version string into four integer parts plus an optional
+	 * pre-release tag.
 	 *
-	 * Pre-release and build suffixes are dropped ("7.2-beta1" becomes 7.2.0.0),
-	 * and up to four numeric parts are kept.
+	 * Pre-release suffixes (dev, alpha, beta, RC, src) are preserved so that
+	 * "7.1.2-beta1" and "6.9.5-RC1" sort earlier than the final release.
 	 *
 	 * @param mixed $version Version string.
-	 * @return int[]|null Four parts, or null when the value has no leading number.
+	 * @return array|null Four integer parts + pre-release string, or null when unparseable.
 	 */
 	private static function parse_version( $version ) {
 		if ( ! is_string( $version ) && ! is_int( $version ) && ! is_float( $version ) ) {
@@ -424,7 +468,7 @@ class ADC_Security_Firewall_Registry {
 
 		$version = trim( (string) $version );
 
-		if ( ! preg_match( '/^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?/', $version, $matches ) ) {
+		if ( ! preg_match( '/^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?(.*)$/', $version, $matches ) ) {
 			return null;
 		}
 
@@ -434,12 +478,21 @@ class ADC_Security_Firewall_Registry {
 			$parts[] = isset( $matches[ $i ] ) && '' !== $matches[ $i ] ? (int) $matches[ $i ] : 0;
 		}
 
+		$suffix     = isset( $matches[5] ) ? trim( $matches[5] ) : '';
+		$prerelease = '';
+
+		if ( '' !== $suffix && 1 === preg_match( '/^[-_.+]?(dev|alpha|a|beta|b|rc|src)(?:$|[^a-z])/i', $suffix ) ) {
+			$prerelease = strtolower( ltrim( $suffix, '-_.+' ) );
+		}
+
+		$parts[] = $prerelease;
+
 		return $parts;
 	}
 
 	/**
-	 * @param int[] $a Parsed version.
-	 * @param int[] $b Parsed version.
+	 * @param array $a Parsed version.
+	 * @param array $b Parsed version.
 	 * @return int -1, 0 or 1.
 	 */
 	private static function compare( array $a, array $b ) {
@@ -449,7 +502,22 @@ class ADC_Security_Firewall_Registry {
 			}
 		}
 
-		return 0;
+		$a_pre = isset( $a[4] ) ? $a[4] : '';
+		$b_pre = isset( $b[4] ) ? $b[4] : '';
+
+		if ( $a_pre === $b_pre ) {
+			return 0;
+		}
+
+		if ( '' === $a_pre ) {
+			return 1;
+		}
+
+		if ( '' === $b_pre ) {
+			return -1;
+		}
+
+		return version_compare( '0-' . $a_pre, '0-' . $b_pre );
 	}
 
 	/**

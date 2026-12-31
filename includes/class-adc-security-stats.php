@@ -25,7 +25,7 @@ class ADC_Security_Stats {
 	 * @param bool $force_refresh Bypass the cached copy.
 	 * @return array{
 	 *     attempts_24h:int,attempts_7d:int,attempts_30d:int,
-	 *     top_ips:array,top_usernames:array,sparkline:array
+	 *     top_ips:array,sparkline:array
 	 * }
 	 */
 	public static function get_login_stats( $force_refresh = false ) {
@@ -39,12 +39,11 @@ class ADC_Security_Stats {
 		$table = ADC_Security_Install::events_table();
 
 		$stats = array(
-			'attempts_24h'  => self::count_since( $table, 'login_failed', 1 ),
-			'attempts_7d'   => self::count_since( $table, 'login_failed', 7 ),
-			'attempts_30d'  => self::count_since( $table, 'login_failed', 30 ),
-			'top_ips'       => self::top_column( $table, 'login_failed', 'ip', 5 ),
-			'top_usernames' => self::top_column( $table, 'login_failed', 'username', 5 ),
-			'sparkline'     => self::daily_counts( $table, 'login_failed', 30 ),
+			'attempts_24h' => self::count_since( $table, 'login_failed', 1 ),
+			'attempts_7d'  => self::count_since( $table, 'login_failed', 7 ),
+			'attempts_30d' => self::count_since( $table, 'login_failed', 30 ),
+			'top_ips'      => self::top_column( $table, 'login_failed', 'ip', 5 ),
+			'sparkline'    => self::daily_counts( $table, 'login_failed', 30 ),
 		);
 
 		set_transient( self::CACHE_KEY, $stats, self::CACHE_TTL );
@@ -65,8 +64,6 @@ class ADC_Security_Stats {
 				return $cached;
 			}
 		}
-
-		$table = ADC_Security_Install::events_table();
 
 		$blocked = array( 'woo_checkout_blocked', 'woo_registration_blocked', 'woo_lost_password_blocked' );
 		$flagged = array( 'woo_checkout_flagged', 'woo_registration_flagged', 'woo_lost_password_flagged' );
@@ -118,7 +115,7 @@ class ADC_Security_Stats {
 	 */
 	private static function count_since( $table, $event_type, $days ) {
 		global $wpdb;
-		$since = gmdate( 'Y-m-d H:i:s', time() - ( $days * DAY_IN_SECONDS ) );
+		$since = ADC_Security_Events::local_time( time() - ( $days * DAY_IN_SECONDS ) );
 
 		return (int) $wpdb->get_var(
 			$wpdb->prepare(
@@ -134,7 +131,7 @@ class ADC_Security_Stats {
 	 */
 	private static function top_column( $table, $event_type, $column, $limit ) {
 		global $wpdb;
-		$since = gmdate( 'Y-m-d H:i:s', time() - ( 30 * DAY_IN_SECONDS ) );
+		$since = ADC_Security_Events::local_time( time() - ( 30 * DAY_IN_SECONDS ) );
 
 		if ( ! in_array( $column, array( 'ip', 'username' ), true ) ) {
 			return array();
@@ -161,7 +158,7 @@ class ADC_Security_Stats {
 	 */
 	private static function daily_counts( $table, $event_type, $days ) {
 		global $wpdb;
-		$since = gmdate( 'Y-m-d 00:00:00', time() - ( ( $days - 1 ) * DAY_IN_SECONDS ) );
+		$since = ADC_Security_Events::local_time( time() - ( ( $days - 1 ) * DAY_IN_SECONDS ), 'Y-m-d' ) . ' 00:00:00';
 
 		$rows = $wpdb->get_results(
 			$wpdb->prepare(
@@ -180,20 +177,11 @@ class ADC_Security_Stats {
 
 		$series = array();
 		for ( $i = $days - 1; $i >= 0; $i-- ) {
-			$day            = gmdate( 'Y-m-d', time() - ( $i * DAY_IN_SECONDS ) );
+			$day            = ADC_Security_Events::local_time( time() - ( $i * DAY_IN_SECONDS ), 'Y-m-d' );
 			$series[ $day ] = isset( $by_day[ $day ] ) ? $by_day[ $day ] : 0;
 		}
 
 		return $series;
-	}
-
-	/**
-	 * Invalidate the cached stats, e.g. after a manual events purge.
-	 */
-	public static function flush_cache() {
-		delete_transient( self::CACHE_KEY );
-		delete_transient( self::WOO_CACHE_KEY );
-		delete_transient( self::FIREWALL_CACHE_KEY . 7 );
 	}
 
 	/**
@@ -215,7 +203,7 @@ class ADC_Security_Stats {
 
 		$table        = ADC_Security_Install::events_table();
 		$placeholders = implode( ',', array_fill( 0, count( $types ), '%s' ) );
-		$params       = array_merge( $types, array( gmdate( 'Y-m-d H:i:s', (int) $since ) ) );
+		$params       = array_merge( $types, array( ADC_Security_Events::local_time( (int) $since ) ) );
 
 		$rows = $wpdb->get_results(
 			$wpdb->prepare(
@@ -252,7 +240,7 @@ class ADC_Security_Stats {
 				"SELECT COUNT(*) FROM {$table} WHERE event_type = %s AND severity = %d AND event_time >= %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedTableName
 				$event_type,
 				(int) $severity,
-				gmdate( 'Y-m-d H:i:s', (int) $since )
+				ADC_Security_Events::local_time( (int) $since )
 			)
 		);
 	}

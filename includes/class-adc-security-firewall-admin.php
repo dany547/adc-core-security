@@ -18,7 +18,7 @@ class ADC_Security_Firewall_Admin {
 	 * General rules whose decision depends on the visitor IP address.
 	 * Their Log only mode is forced while the visitor IP cannot be trusted.
 	 */
-	const IP_BASED_RULES = array( 'limit_anonymous_search' );
+	const IP_BASED_RULES = array( 'block_vulnerability_probes', 'limit_anonymous_search' );
 
 	/**
 	 * Register admin-post handlers.
@@ -26,6 +26,7 @@ class ADC_Security_Firewall_Admin {
 	public static function init() {
 		add_action( 'admin_post_adc_security_firewall_save', array( __CLASS__, 'handle_save' ) );
 		add_action( 'admin_post_adc_security_firewall_allow', array( __CLASS__, 'handle_allow' ) );
+		add_action( 'admin_post_adc_security_firewall_clear_safe_mode', array( __CLASS__, 'handle_clear_safe_mode' ) );
 	}
 
 	/**
@@ -63,7 +64,10 @@ class ADC_Security_Firewall_Admin {
 		}
 		$new['rules'] = $rules;
 
-		// allowlist_patterns and safe_mode are preserved from the current options.
+		// allowlist_patterns and active safe_mode entries are preserved; expired safe_mode entries are pruned.
+		$new['safe_mode'] = ADC_Security_Firewall_Rules::prune_safe_mode(
+			isset( $new['safe_mode'] ) && is_array( $new['safe_mode'] ) ? $new['safe_mode'] : array()
+		);
 		update_option( ADC_Security_Firewall_Rules::OPTION_NAME, $new );
 
 		add_settings_error(
@@ -92,7 +96,7 @@ class ADC_Security_Firewall_Admin {
 			add_settings_error(
 				ADC_Security_Firewall_Rules::OPTION_NAME,
 				'adc_security_firewall_allowed',
-				esc_html__( 'This pattern will no longer be blocked. Matches are still recorded in the list below.', 'adc-security' ),
+				esc_html__( 'This pattern is now allowlisted and will be skipped by the firewall.', 'adc-security' ),
 				'updated'
 			);
 		} else {
@@ -100,6 +104,38 @@ class ADC_Security_Firewall_Admin {
 				ADC_Security_Firewall_Rules::OPTION_NAME,
 				'adc_security_firewall_allow_failed',
 				esc_html__( 'That pattern could not be allowed.', 'adc-security' ),
+				'error'
+			);
+		}
+
+		self::redirect_notice();
+	}
+
+	/**
+	 * Turn blocking back on immediately for one rule in safe mode (admin-post,
+	 * nonce and capability checked).
+	 */
+	public static function handle_clear_safe_mode() {
+		check_admin_referer( 'adc_security_firewall_clear_safe_mode', 'adc_security_firewall_clear_safe_mode_nonce' );
+
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You do not have permission to perform this action.', 'adc-security' ) );
+		}
+
+		$rule_id = isset( $_POST['rule_id'] ) && is_string( $_POST['rule_id'] ) ? sanitize_key( wp_unslash( $_POST['rule_id'] ) ) : '';
+
+		if ( '' !== $rule_id && ADC_Security_Firewall_Rules::clear_safe_mode( $rule_id ) ) {
+			add_settings_error(
+				ADC_Security_Firewall_Rules::OPTION_NAME,
+				'adc_security_firewall_safe_mode_cleared',
+				esc_html__( 'Safe mode cleared. Blocking is back on for this rule.', 'adc-security' ),
+				'updated'
+			);
+		} else {
+			add_settings_error(
+				ADC_Security_Firewall_Rules::OPTION_NAME,
+				'adc_security_firewall_safe_mode_clear_failed',
+				esc_html__( 'Safe mode could not be cleared for that rule.', 'adc-security' ),
 				'error'
 			);
 		}
@@ -141,6 +177,9 @@ class ADC_Security_Firewall_Admin {
 		$action_url = esc_url( admin_url( 'admin-post.php' ) );
 		$reliable   = ADC_Security_Ip::is_client_ip_reliable();
 
+		$active_safe_mode = ADC_Security_Firewall_Rules::prune_safe_mode(
+			isset( $options['safe_mode'] ) && is_array( $options['safe_mode'] ) ? $options['safe_mode'] : array()
+		);
 		$active_count     = 0;
 		$not_needed_count = 0;
 		$statuses         = array();
@@ -162,7 +201,7 @@ class ADC_Security_Firewall_Admin {
 			}
 		}
 		?>
-		<?php self::render_at_a_glance( $options, $rules ); ?>
+		<?php self::render_at_a_glance( $options, $rules, $statuses ); ?>
 
 		<div class="adc-admin-panel adc-fw adc-fw-matches">
 			<h2 class="adc-no-top-margin">Recent matches</h2>
@@ -268,7 +307,8 @@ class ADC_Security_Firewall_Admin {
 					$statuses,
 					$stored,
 					$counts,
-					$reliable
+					$reliable,
+					$active_safe_mode
 				);
 				self::render_rule_table(
 					'adc-fw-generic',
@@ -277,12 +317,22 @@ class ADC_Security_Firewall_Admin {
 					$statuses,
 					$stored,
 					$counts,
-					$reliable
+					$reliable,
+					$active_safe_mode
 				);
 				?>
 
 				<?php submit_button( 'Save firewall settings' ); ?>
 			</form>
+			<?php foreach ( $active_safe_mode as $safe_rule_id => $safe_until ) : ?>
+				<?php if ( isset( $rules[ $safe_rule_id ] ) ) : ?>
+					<form id="<?php echo esc_attr( 'adc-fw-clear-safe-' . sanitize_html_class( $safe_rule_id ) ); ?>" method="post" action="<?php echo $action_url; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- esc_url() above. ?>">
+						<?php wp_nonce_field( 'adc_security_firewall_clear_safe_mode', 'adc_security_firewall_clear_safe_mode_nonce' ); ?>
+						<input type="hidden" name="action" value="adc_security_firewall_clear_safe_mode">
+						<input type="hidden" name="rule_id" value="<?php echo esc_attr( $safe_rule_id ); ?>">
+					</form>
+				<?php endif; ?>
+			<?php endforeach; ?>
 		</div>
 
 		<?php
@@ -291,24 +341,25 @@ class ADC_Security_Firewall_Admin {
 	/**
 	 * "At a glance" summary at the top of the Firewall tab.
 	 *
-	 * @param array $options Firewall options.
-	 * @param array $rules   Registry rules.
+	 * @param array $options  Firewall options.
+	 * @param array $rules    Registry rules.
+	 * @param array $statuses Effective status per rule id.
 	 */
-	private static function render_at_a_glance( array $options, array $rules ) {
-		$enabled = ! empty( $options['enabled'] );
-		$mode    = isset( $options['mode'] ) && 'enforce' === $options['mode'] ? 'enforce' : 'monitor';
-		$stored  = isset( $options['rules'] ) && is_array( $options['rules'] ) ? $options['rules'] : array();
-		$safe    = isset( $options['safe_mode'] ) && is_array( $options['safe_mode'] ) ? $options['safe_mode'] : array();
+	private static function render_at_a_glance( array $options, array $rules, array $statuses = array() ) {
+		$enabled     = ! empty( $options['enabled'] );
+		$mode        = isset( $options['mode'] ) && 'enforce' === $options['mode'] ? 'enforce' : 'monitor';
+		$safe        = isset( $options['safe_mode'] ) && is_array( $options['safe_mode'] ) ? $options['safe_mode'] : array();
+		$kill_switch = defined( 'ADC_SECURITY_DISABLE_FIREWALL' ) && ADC_SECURITY_DISABLE_FIREWALL;
 
-		if ( ! $enabled ) {
+		if ( $kill_switch ) {
+			$sentence = 'The firewall is OFF (emergency switch active).';
+		} elseif ( ! $enabled ) {
 			$sentence = 'The firewall is OFF.';
 		} elseif ( 'monitor' === $mode ) {
 			$sentence = 'The firewall is ON in Log only mode - it records matches but blocks nothing.';
 		} else {
 			$sentence = 'The firewall is ON and blocking.';
 		}
-
-		$kill_switch = defined( 'ADC_SECURITY_DISABLE_FIREWALL' ) && ADC_SECURITY_DISABLE_FIREWALL;
 
 		$safe_names = array();
 		foreach ( $safe as $rid => $until ) {
@@ -317,23 +368,53 @@ class ADC_Security_Firewall_Admin {
 			}
 		}
 
-		// Protection list: On/Off comes from the saved options.
-		$cve_total = 0;
-		$cve_on    = 0;
-		$gen_total = 0;
-		$gen_on    = 0;
+		$cve_total      = 0;
+		$cve_applicable = 0;
+		$cve_on         = 0;
+		$gen_total      = 0;
+		$gen_on         = 0;
 		foreach ( $rules as $rid => $rule ) {
-			$choice = isset( $stored[ $rid ] ) && in_array( $stored[ $rid ], array( 'on', 'monitor' ), true );
+			$status = isset( $statuses[ $rid ] ) ? $statuses[ $rid ] : ADC_Security_Firewall_Rules::get_effective_status( $rid );
+			$state  = isset( $status['state'] ) ? $status['state'] : 'disabled';
+			$active = $enabled && ! $kill_switch && in_array( $state, array( 'active', 'monitor' ), true );
+
 			if ( self::is_generic_rule( $rule ) ) {
 				++$gen_total;
-				$gen_on += $choice ? 1 : 0;
+				$gen_on += $active ? 1 : 0;
 			} else {
 				++$cve_total;
-				$cve_on += $choice ? 1 : 0;
+				if ( 'not_needed' !== $state ) {
+					++$cve_applicable;
+				}
+				$cve_on += $active ? 1 : 0;
 			}
 		}
 
-		$htaccess_on = isset( $options['htaccess_rules'] ) && is_array( $options['htaccess_rules'] ) && in_array( 'block_sensitive_files', $options['htaccess_rules'], true );
+		if ( ! $enabled || $kill_switch ) {
+			$cve_badge  = 'Off';
+			$cve_class  = 'adc-fw-badge-off';
+			$cve_detail = 'Firewall is turned off';
+			$gen_badge  = 'Off';
+			$gen_class  = 'adc-fw-badge-off';
+			$gen_detail = 'Firewall is turned off';
+		} else {
+			if ( 0 === $cve_applicable ) {
+				$cve_badge  = 'Not needed';
+				$cve_class  = 'adc-fw-badge-ok';
+				$cve_detail = 'All listed vulnerabilities are fixed in this WordPress version';
+			} else {
+				$cve_badge  = $cve_on > 0 ? 'On' : 'Off';
+				$cve_class  = $cve_on > 0 ? 'adc-fw-badge-active' : 'adc-fw-badge-off';
+				$cve_detail = sprintf( '%d of %d applicable rules active', $cve_on, $cve_applicable );
+			}
+			$gen_badge  = $gen_on > 0 ? 'On' : 'Off';
+			$gen_class  = $gen_on > 0 ? 'adc-fw-badge-active' : 'adc-fw-badge-off';
+			$gen_detail = sprintf( '%d of %d rules active', $gen_on, $gen_total );
+		}
+
+		$opts        = get_option( 'adc_security_options', array() );
+		$opts        = is_array( $opts ) ? $opts : array();
+		$htaccess_on = isset( $opts['htaccess_rules'] ) && is_array( $opts['htaccess_rules'] ) && in_array( 'block_sensitive_files', $opts['htaccess_rules'], true );
 		$htaccess    = ( new ADC_Security_Htaccess() )->get_status();
 		if ( isset( $htaccess['error'] ) ) {
 			$htaccess_state = 'Could not be checked';
@@ -349,24 +430,22 @@ class ADC_Security_Firewall_Admin {
 			$htaccess_class = 'adc-fw-badge-off';
 		}
 
-		$opts = get_option( 'adc_security_options', array() );
-		$opts = is_array( $opts ) ? $opts : array();
 		$allow_count = self::count_lines( isset( $opts['ip_allowlist'] ) ? $opts['ip_allowlist'] : '' );
 		$deny_count  = self::count_lines( isset( $opts['ip_denylist'] ) ? $opts['ip_denylist'] : '' );
 
 		$protections = array(
 			array(
 				'label'  => 'Known WordPress vulnerabilities',
-				'badge'  => $cve_on > 0 ? 'On' : 'Off',
-				'class'  => $cve_on > 0 ? 'adc-fw-badge-active' : 'adc-fw-badge-off',
-				'detail' => sprintf( '%d of %d rules turned on', $cve_on, $cve_total ),
+				'badge'  => $cve_badge,
+				'class'  => $cve_class,
+				'detail' => $cve_detail,
 				'tab'    => 'firewall',
 			),
 			array(
 				'label'  => 'General protection rules',
-				'badge'  => $gen_on > 0 ? 'On' : 'Off',
-				'class'  => $gen_on > 0 ? 'adc-fw-badge-active' : 'adc-fw-badge-off',
-				'detail' => sprintf( '%d of %d rules turned on', $gen_on, $gen_total ),
+				'badge'  => $gen_badge,
+				'class'  => $gen_class,
+				'detail' => $gen_detail,
 				'tab'    => 'firewall',
 			),
 			array(
@@ -486,15 +565,16 @@ class ADC_Security_Firewall_Admin {
 	/**
 	 * One rules table (CVE or general) with its sub-heading.
 	 *
-	 * @param string $id          Element id prefix.
-	 * @param string $heading     Sub-heading text.
-	 * @param array  $group_rules Registry rules in this group.
-	 * @param array  $statuses    Effective status per rule id.
-	 * @param array  $stored      Saved per-rule choices.
-	 * @param array  $counts      Blocks in the last 7 days per rule id.
-	 * @param bool   $reliable    Whether the visitor IP can be trusted.
+	 * @param string $id               Element id prefix.
+	 * @param string $heading          Sub-heading text.
+	 * @param array  $group_rules      Registry rules in this group.
+	 * @param array  $statuses         Effective status per rule id.
+	 * @param array  $stored           Saved per-rule choices.
+	 * @param array  $counts           Blocks in the last 7 days per rule id.
+	 * @param bool   $reliable         Whether the visitor IP can be trusted.
+	 * @param array  $active_safe_mode Active safe_mode entries (rule_id => expiry).
 	 */
-	private static function render_rule_table( $id, $heading, array $group_rules, array $statuses, array $stored, array $counts, $reliable ) {
+	private static function render_rule_table( $id, $heading, array $group_rules, array $statuses, array $stored, array $counts, $reliable, array $active_safe_mode = array() ) {
 		if ( empty( $group_rules ) ) {
 			return;
 		}
@@ -527,8 +607,9 @@ class ADC_Security_Firewall_Admin {
 						$select_id = 'adc-fw-rule-' . sanitize_html_class( $rule_id );
 						$title     = isset( $rule['title'] ) ? $rule['title'] : $rule_id;
 						$cve_url   = self::first_source_url( $rule );
-						$forced    = $generic && in_array( $rule_id, self::IP_BASED_RULES, true ) && ! $reliable;
-						$affected  = $generic ? 'Always' : ( isset( $rule['affected'] ) && is_array( $rule['affected'] ) ? implode( ', ', array_map( 'strval', $rule['affected'] ) ) : '' );
+						$forced       = $generic && in_array( $rule_id, self::IP_BASED_RULES, true ) && ! $reliable;
+						$in_safe_mode = isset( $active_safe_mode[ $rule_id ] );
+						$affected     = $generic ? 'Always' : ( isset( $rule['affected'] ) && is_array( $rule['affected'] ) ? implode( ', ', array_map( 'strval', $rule['affected'] ) ) : '' );
 						$fixed     = $generic ? '-' : self::format_fixed( isset( $rule['fixed'] ) ? $rule['fixed'] : array() );
 						$block_cnt = isset( $counts[ $rule_id ] ) ? (int) $counts[ $rule_id ] : 0;
 						?>
@@ -554,6 +635,9 @@ class ADC_Security_Firewall_Admin {
 								<?php echo self::status_badge( $state ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- built from escaped parts. ?>
 								<?php if ( '' !== $reason ) : ?>
 									<br><span class="description"><?php echo esc_html( $reason ); ?></span>
+								<?php endif; ?>
+								<?php if ( $in_safe_mode ) : ?>
+									<br><button type="submit" form="<?php echo esc_attr( 'adc-fw-clear-safe-' . sanitize_html_class( $rule_id ) ); ?>" class="button button-secondary"><?php esc_html_e( 'Turn blocking back on now', 'adc-security' ); ?></button>
 								<?php endif; ?>
 								<?php if ( $forced ) : ?>
 									<br><span class="description">Log only (forced: visitor IP not reliable)</span>

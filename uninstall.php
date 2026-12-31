@@ -10,91 +10,130 @@ if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
 	exit;
 }
 
-// Remove plugin options.
-delete_option( 'adc_security_options' );
-delete_option( 'adc_security_version' );
-delete_option( 'adc_security_error_log' );
-delete_option( 'adc_locked_ips' );
-delete_option( 'adc_security_htaccess_backup' );
-delete_option( 'adc_security_htaccess_state' );
-delete_option( 'adc_security_keys_backup' );
-delete_option( 'adc_security_db_version' );
-delete_option( 'adc_security_firewall' );
-delete_option( 'adc_security_firewall_db' );
+global $wpdb;
 
-// Remove named transients and the events-retention cron.
-$transients = array(
-	'adc_security_flush_rewrite_rules',
-	'adc_security_login_stats',
-);
-foreach ( $transients as $transient ) {
-	delete_transient( $transient );
+$adc_security_uninstall_site = static function () use ( $wpdb ) {
+	// Remove plugin options.
+	$options = array(
+		'adc_security_options',
+		'adc_security_version',
+		'adc_security_error_log',
+		'adc_locked_ips',
+		'adc_security_htaccess_backup',
+		'adc_security_htaccess_state',
+		'adc_security_keys_backup',
+		'adc_security_db_version',
+		'adc_security_firewall',
+		'adc_security_firewall_db',
+		'adc_security_integrity_state',
+		'adc_security_integrity_result',
+		'adc_security_vuln_result',
+		'adc_security_cron_last_run',
+		'adc_security_csp_reports',
+		'adc_security_csp_scan',
+	);
+	foreach ( $options as $option ) {
+		delete_option( $option );
+	}
+
+	// Remove per-user atomic 2FA lock options (adc_2fa_lock_*).
+	$wpdb->query(
+		$wpdb->prepare(
+			"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s",
+			$wpdb->esc_like( 'adc_2fa_lock_' ) . '%'
+		)
+	); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedTableName
+
+	// Remove named transients.
+	$transients = array(
+		'adc_security_flush_rewrite_rules',
+		'adc_security_login_stats',
+		'adc_security_woo_stats',
+		'adc_update_latest_release',
+	);
+	foreach ( $transients as $transient ) {
+		delete_transient( $transient );
+	}
+
+	// Remove dynamic transients (brute force, math/shapes captcha, 2FA,
+	// rate limiting, WooCommerce counters, checksum/vuln caches, firewall
+	// state/stats, and updater cache).
+	$transient_prefixes = array(
+		'adc_bf_',
+		'adc_math_captcha_',
+		'adc_shapes_',
+		'adc_2fa_',
+		'adc_rl_',
+		'adc_woo_',
+		'adc_cksum_',
+		'adc_vuln_',
+		'adc_fw_',
+		'adc_security_firewall_stats_',
+		'adc_update_',
+	);
+	foreach ( $transient_prefixes as $prefix ) {
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s",
+				$wpdb->esc_like( '_transient_' . $prefix ) . '%',
+				$wpdb->esc_like( '_transient_timeout_' . $prefix ) . '%'
+			)
+		); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedTableName
+	}
+
+	// Clear scheduled cron hooks.
+	$cron_hooks = array(
+		'adc_security_prune_events',
+		'adc_security_integrity_scan',
+		'adc_security_integrity_tick',
+		'adc_security_vuln_scan',
+	);
+	foreach ( $cron_hooks as $hook ) {
+		wp_clear_scheduled_hook( $hook );
+	}
+
+	// Drop the audit-log events table.
+	$wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}adc_security_events" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedTableName, WordPress.DB.PreparedSQL.NotPrepared
+};
+
+if ( is_multisite() ) {
+	$site_ids = get_sites(
+		array(
+			'fields' => 'ids',
+			'number' => 0,
+		)
+	);
+	foreach ( $site_ids as $site_id ) {
+		switch_to_blog( (int) $site_id );
+		try {
+			$adc_security_uninstall_site();
+		} finally {
+			restore_current_blog();
+		}
+	}
+} else {
+	$adc_security_uninstall_site();
 }
 
-wp_clear_scheduled_hook( 'adc_security_prune_events' );
-
-// Remove per-IP brute-force and per-token captcha transients (their names are
-// dynamic hashes/tokens, so they cannot be targeted with delete_transient()).
-global $wpdb;
-$wpdb->query(
-	"DELETE FROM {$wpdb->options} WHERE option_name LIKE '\_transient\_adc\_bf\_%' OR option_name LIKE '\_transient\_timeout\_adc\_bf\_%' OR option_name LIKE '\_transient\_adc\_math\_captcha\_%' OR option_name LIKE '\_transient\_timeout\_adc\_math\_captcha\_%'"
-);
-
-// Drop the audit-log events table.
-$wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}adc_security_events" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedTableName, WordPress.DB.PreparedSQL.NotPrepared
-
-// Remove per-user 2FA data.
-$two_fa_meta_keys = array(
+// Remove per-user 2FA data, last-login timestamps, and dismissed notice flags
+// from the shared usermeta table.
+// Order IP meta (_adc_security_order_ip) is intentionally kept: it belongs to
+// the order record and is useful for post-incident fraud review.
+$user_meta_keys = array(
 	'adc_security_totp_secret',
 	'adc_security_totp_pending_secret',
 	'adc_security_totp_enabled',
 	'adc_security_totp_recovery_codes',
 	'adc_security_2fa_required_since',
+	'adc_2fa_last_step',
+	'_adc_last_login',
+	'adc_security_dismiss_admin_username_notice',
+	'adc_security_dismiss_php_notice',
 );
-foreach ( $two_fa_meta_keys as $meta_key ) {
-	$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->usermeta} WHERE meta_key = %s", $meta_key ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedTableName
+foreach ( $user_meta_keys as $meta_key ) {
+	if ( function_exists( 'delete_metadata' ) ) {
+		delete_metadata( 'user', 0, $meta_key, '', true );
+	} else {
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->usermeta} WHERE meta_key = %s", $meta_key ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedTableName
+	}
 }
-
-// Remove the last-login timestamps written by the Users screen columns.
-// Order IP meta (_adc_security_order_ip) is intentionally kept: it belongs to
-// the order record and is useful for post-incident fraud review.
-$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->usermeta} WHERE meta_key = %s", '_adc_last_login' ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedTableName
-
-// Remove pending-login / lockout / one-time-display transients created during 2FA.
-$wpdb->query(
-	"DELETE FROM {$wpdb->options} WHERE option_name LIKE '\_transient\_adc\_2fa\_%' OR option_name LIKE '\_transient\_timeout\_adc\_2fa\_%'"
-);
-
-// Remove rate-limiter token-bucket transients (dynamic per-IP names).
-$wpdb->query(
-	"DELETE FROM {$wpdb->options} WHERE option_name LIKE '\_transient\_adc\_rl\_%' OR option_name LIKE '\_transient\_timeout\_adc\_rl\_%'"
-);
-
-// Remove WooCommerce checkout-attempt, order-velocity and registration counters.
-$wpdb->query(
-	"DELETE FROM {$wpdb->options} WHERE option_name LIKE '\_transient\_adc\_woo\_%' OR option_name LIKE '\_transient\_timeout\_adc\_woo\_%'"
-);
-
-// Remove file integrity / plugin health scan state and clear their crons.
-delete_option( 'adc_security_integrity_state' );
-delete_option( 'adc_security_integrity_result' );
-delete_option( 'adc_security_vuln_result' );
-delete_option( 'adc_security_cron_last_run' );
-wp_clear_scheduled_hook( 'adc_security_integrity_scan' );
-wp_clear_scheduled_hook( 'adc_security_integrity_tick' );
-wp_clear_scheduled_hook( 'adc_security_vuln_scan' );
-
-// Remove cached plugin/theme checksum lookups (dynamic per-slug+version names).
-$wpdb->query(
-	"DELETE FROM {$wpdb->options} WHERE option_name LIKE '\_transient\_adc\_cksum\_%' OR option_name LIKE '\_transient\_timeout\_adc\_cksum\_%'"
-);
-
-// Remove cached vulnerability-feed lookups (dynamic per-component names).
-$wpdb->query(
-	"DELETE FROM {$wpdb->options} WHERE option_name LIKE '\_transient\_adc\_vuln\_%' OR option_name LIKE '\_transient\_timeout\_adc\_vuln\_%'"
-);
-
-// Remove firewall rule state: block-streak counters and the error-log throttle (adc_fw_ prefix).
-$wpdb->query(
-	"DELETE FROM {$wpdb->options} WHERE option_name LIKE '\_transient\_adc\_fw\_%' OR option_name LIKE '\_transient\_timeout\_adc\_fw\_%'"
-);

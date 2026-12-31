@@ -13,9 +13,9 @@
  *   most one error per hour.
  * - Every enforced or monitored match goes to the Activity log (event type
  *   'virtual_patch') with rule_id, mode, fingerprint and cve.
- * - A rule that blocks legitimate-looking traffic (logged-in cookie or
- *   same-origin Referer) several times in a minute drops to monitor mode for a
- *   day (safe mode).
+ * - A rule that blocks verified logged-in traffic several times in a minute
+ *   drops to monitor mode for a day (safe mode). Logged-out visitors never
+ *   trigger safe mode.
  *
  * @package ADCSecurity
  */
@@ -36,11 +36,12 @@ class ADC_Security_Firewall_Rules {
 
 	const EVENT_TYPE = 'virtual_patch';
 
-	const RULE_PAGE_TEMPLATE = 'block_page_template_traversal';
-	const RULE_BATCH         = 'block_rest_batch_unauth';
-	const RULE_AUTHOR        = 'reject_author_query_injection';
-	const RULE_PROBE         = 'block_vulnerability_probes';
-	const RULE_SEARCH        = 'limit_anonymous_search';
+	const RULE_PAGE_TEMPLATE     = 'block_page_template_traversal';
+	const RULE_BATCH             = 'block_rest_batch_unauth';
+	const RULE_AUTHOR            = 'reject_author_query_injection';
+	const RULE_COMMENT_SHORTCODE = 'block_comment_shortcode_escape';
+	const RULE_PROBE             = 'block_vulnerability_probes';
+	const RULE_SEARCH            = 'limit_anonymous_search';
 
 	const PROBE_THRESHOLD      = 8;
 	const PROBE_WINDOW         = 300;
@@ -91,6 +92,13 @@ class ADC_Security_Firewall_Rules {
 	 * @var bool|null
 	 */
 	private $ip_reliable = null;
+
+	/**
+	 * Whether pagename traversal has already matched and been processed on this request.
+	 *
+	 * @var bool
+	 */
+	private $page_template_handled = false;
 
 	// -------------------------------------------------------------------------
 	// Options
@@ -165,18 +173,27 @@ class ADC_Security_Firewall_Rules {
 			return;
 		}
 
-		$options          = self::get_options();
+		$options          = $this->current_options();
 		$this->wp_version = (string) get_bloginfo( 'version' );
 
 		$status_options = $this->decision_options( $options );
 
-		$states = array();
+		$persistent_states = array();
+		$states            = array();
 		foreach ( ADC_Security_Firewall_Registry::get_rule_ids() as $rule_id ) {
-			$status             = ADC_Security_Firewall_Registry::status( $rule_id, $this->wp_version, $status_options );
-			$states[ $rule_id ] = $status['state'];
+			$persistent_status             = ADC_Security_Firewall_Registry::status( $rule_id, $this->wp_version, $options );
+			$persistent_states[ $rule_id ] = $persistent_status['state'];
+
+			if ( ! empty( $status_options['ip_unreliable'] ) && ADC_Security_Firewall_Registry::is_generic( $rule_id ) ) {
+				$request_status     = ADC_Security_Firewall_Registry::status( $rule_id, $this->wp_version, $status_options );
+				$states[ $rule_id ] = $request_status['state'];
+			} else {
+				$states[ $rule_id ] = $persistent_status['state'];
+			}
 		}
 
-		$this->track_monitor_since( $options, $states );
+		// Never persist monitor_since from request-volatile ip_unreliable.
+		$this->track_monitor_since( $options, $persistent_states );
 
 		foreach ( $states as $rule_id => $state ) {
 			if ( ! in_array( $state, array( ADC_Security_Firewall_Registry::STATE_NOT_NEEDED, ADC_Security_Firewall_Registry::STATE_DISABLED ), true ) ) {
@@ -190,6 +207,7 @@ class ADC_Security_Firewall_Rules {
 
 		if ( isset( $this->active[ self::RULE_PAGE_TEMPLATE ] ) ) {
 			add_action( 'init', array( $this, 'guard_page_template_traversal' ), 0 );
+			add_action( 'parse_request', array( $this, 'guard_page_template_traversal_query_var' ), 0 );
 		}
 
 		if ( isset( $this->active[ self::RULE_AUTHOR ] ) ) {
@@ -198,6 +216,11 @@ class ADC_Security_Firewall_Rules {
 
 		if ( isset( $this->active[ self::RULE_BATCH ] ) || isset( $this->active[ self::RULE_AUTHOR ] ) ) {
 			add_filter( 'rest_pre_dispatch', array( $this, 'guard_rest' ), 1, 3 );
+		}
+
+		if ( isset( $this->active[ self::RULE_COMMENT_SHORTCODE ] ) ) {
+			add_filter( 'preprocess_comment', array( $this, 'guard_comment_shortcode_escape' ), 0 );
+			add_filter( 'rest_preprocess_comment', array( $this, 'guard_rest_comment_shortcode_escape' ), 0, 2 );
 		}
 
 		if ( isset( $this->active[ self::RULE_PROBE ] ) ) {
@@ -237,6 +260,11 @@ class ADC_Security_Firewall_Rules {
 	/**
 	 * Options for registry status and engine decisions: the stored options plus
 	 * the request's IP trust state. Never saved back to the database.
+	 *
+	 * Limit: IP reliability is evaluated per request from forwarding headers to
+	 * protect sites behind an unconfigured CDN/proxy from blocking all visitors
+	 * as one IP. Because a direct visitor can supply a forwarding header, this
+	 * downgrade is request-scoped only and is never persisted to monitor_since.
 	 *
 	 * @param array|null $options Options to start from (defaults to the current request's options).
 	 * @return array
@@ -381,29 +409,180 @@ class ADC_Security_Firewall_Rules {
 	// -------------------------------------------------------------------------
 
 	/**
-	 * Screen front-end pagename values for page-template traversal.
+	 * Screen front-end pagename values for page-template traversal (query/body).
 	 */
 	public function guard_page_template_traversal() {
-		if ( is_admin() ) {
+		if ( is_admin() || $this->page_template_handled ) {
 			return;
 		}
 
-		if ( 'block' === $this->screen( self::RULE_PAGE_TEMPLATE, array( $this, 'find_page_template_traversal' ) ) ) {
+		$matched = false;
+		$action  = $this->screen(
+			self::RULE_PAGE_TEMPLATE,
+			function () use ( &$matched ) {
+				$hit = $this->find_page_template_traversal();
+				if ( is_array( $hit ) ) {
+					$matched = true;
+				}
+				return $hit;
+			}
+		);
+
+		if ( $matched ) {
+			$this->page_template_handled = true;
+		}
+
+		if ( 'block' === $action ) {
 			$this->deny_request();
 		}
 	}
 
 	/**
-	 * Screen front-end query arguments for author__in / author__not_in injection.
+	 * Screen parsed pagename query var for pretty-permalink traversal at
+	 * parse_request priority 0, at most once per request.
+	 *
+	 * @param WP $wp Current WordPress environment instance.
+	 */
+	public function guard_page_template_traversal_query_var( $wp ) {
+		if ( is_admin() || $this->page_template_handled ) {
+			return;
+		}
+
+		$matched = false;
+		$action  = $this->screen(
+			self::RULE_PAGE_TEMPLATE,
+			function () use ( $wp, &$matched ) {
+				$hit = $this->find_page_template_traversal_in_wp( $wp );
+				if ( is_array( $hit ) ) {
+					$matched = true;
+				}
+				return $hit;
+			}
+		);
+
+		if ( $matched ) {
+			$this->page_template_handled = true;
+		}
+
+		if ( 'block' === $action ) {
+			$this->deny_request();
+		}
+	}
+
+	/**
+	 * Screen front-end query arguments (and unauthenticated admin-ajax.php /
+	 * admin-post.php requests) for author__in / author__not_in injection.
 	 */
 	public function guard_author_query_injection() {
-		if ( is_admin() ) {
+		if ( is_admin() && ! self::is_unauth_admin_endpoint() ) {
 			return;
 		}
 
 		if ( 'block' === $this->screen( self::RULE_AUTHOR, array( $this, 'find_author_query_injection' ) ) ) {
 			$this->deny_request();
 		}
+	}
+
+	/**
+	 * Screen classic form / trackback comments for shortcode attribute C-style
+	 * escapes (GHSA-cr2m-2j4r-3v3x). wp_new_comment() passes slashed data to
+	 * preprocess_comment, so comment_content is unslashed before matching.
+	 *
+	 * @param array $commentdata Comment data passed to preprocess_comment.
+	 * @return array
+	 */
+	public function guard_comment_shortcode_escape( $commentdata ) {
+		if ( ! is_array( $commentdata ) || is_user_logged_in() ) {
+			return $commentdata;
+		}
+
+		if ( ! isset( $commentdata['comment_content'] ) || ! is_string( $commentdata['comment_content'] ) ) {
+			return $commentdata;
+		}
+
+		$content = wp_unslash( $commentdata['comment_content'] );
+
+		$action = $this->screen(
+			self::RULE_COMMENT_SHORTCODE,
+			function () use ( $content ) {
+				return $this->find_comment_shortcode_escape( $content );
+			}
+		);
+
+		if ( 'block' === $action ) {
+			$this->deny_request();
+		}
+
+		return $commentdata;
+	}
+
+	/**
+	 * Screen REST API comment submissions for shortcode attribute C-style
+	 * escapes (GHSA-cr2m-2j4r-3v3x). WP_REST_Comments_Controller passes raw
+	 * (unslashed) comment_content to rest_preprocess_comment and returns any
+	 * WP_Error directly to the client.
+	 *
+	 * @param array|WP_Error  $prepared_comment Prepared comment array or error.
+	 * @param WP_REST_Request $request          Current REST request.
+	 * @return array|WP_Error
+	 */
+	public function guard_rest_comment_shortcode_escape( $prepared_comment, $request = null ) {
+		unset( $request );
+
+		if ( is_wp_error( $prepared_comment ) || ! is_array( $prepared_comment ) || is_user_logged_in() ) {
+			return $prepared_comment;
+		}
+
+		if ( ! isset( $prepared_comment['comment_content'] ) || ! is_string( $prepared_comment['comment_content'] ) ) {
+			return $prepared_comment;
+		}
+
+		$content = $prepared_comment['comment_content'];
+
+		$action = $this->screen(
+			self::RULE_COMMENT_SHORTCODE,
+			function () use ( $content ) {
+				return $this->find_comment_shortcode_escape( $content );
+			}
+		);
+
+		if ( 'block' === $action ) {
+			return $this->rest_denied( 'adc_firewall_comment_shortcode_escape_blocked' );
+		}
+
+		return $prepared_comment;
+	}
+
+	/**
+	 * Whether the current request is a logged-out hit to admin-ajax.php or
+	 * admin-post.php (where WordPress sets WP_ADMIN / is_admin() to true).
+	 *
+	 * @return bool
+	 */
+	private static function is_unauth_admin_endpoint() {
+		if ( is_user_logged_in() ) {
+			return false;
+		}
+
+		if ( ( function_exists( 'wp_doing_ajax' ) && wp_doing_ajax() ) || ( defined( 'DOING_AJAX' ) && DOING_AJAX ) ) {
+			return true;
+		}
+
+		global $pagenow;
+		if ( isset( $pagenow ) && is_string( $pagenow ) && in_array( strtolower( $pagenow ), array( 'admin-ajax.php', 'admin-post.php' ), true ) ) {
+			return true;
+		}
+
+		foreach ( array( 'SCRIPT_NAME', 'PHP_SELF' ) as $key ) {
+			if ( ! empty( $_SERVER[ $key ] ) && is_string( $_SERVER[ $key ] ) ) {
+				$base = strtolower( basename( explode( '?', $_SERVER[ $key ], 2 )[0] ) );
+				if ( 'admin-ajax.php' === $base || 'admin-post.php' === $base ) {
+					return true;
+				}
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -421,19 +600,21 @@ class ADC_Security_Firewall_Rules {
 				return;
 			}
 
-			$path = isset( $_SERVER['REQUEST_URI'] ) ? wp_unslash( $_SERVER['REQUEST_URI'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Matched, never output.
+			$path      = isset( $_SERVER['REQUEST_URI'] ) ? wp_unslash( $_SERVER['REQUEST_URI'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Matched, never output.
+			$home_path = (string) wp_parse_url( home_url(), PHP_URL_PATH );
 
-			if ( ! is_string( $path ) || ! ADC_Security_Firewall_Matchers::is_probe_path( $path ) ) {
+			if ( ! is_string( $path ) || ! ADC_Security_Firewall_Matchers::is_probe_path( $path, $home_path ) ) {
 				return;
 			}
 
-			$ip = ADC_Security_Ip::get_client_ip();
+			$ip     = ADC_Security_Ip::get_client_ip();
+			$bucket = ADC_Security_Ip::bucket_id( $ip );
 
-			if ( '' === $ip ) {
+			if ( '' === $ip || '' === $bucket ) {
 				return;
 			}
 
-			$normalised  = ADC_Security_Firewall_Matchers::normalize_probe_path( $path );
+			$normalised  = ADC_Security_Firewall_Matchers::normalize_probe_path( $path, $home_path );
 			$fingerprint = ADC_Security_Firewall_Engine::fingerprint( self::RULE_PROBE, $normalised );
 
 			if ( $this->should_skip( $fingerprint ) ) {
@@ -446,8 +627,10 @@ class ADC_Security_Firewall_Rules {
 				'detail' => 'Request for a secret file or a known vulnerable path.',
 			);
 
-			if ( ! get_transient( self::PROBE_TRIP_TRANSIENT . md5( $ip ) ) ) {
-				$hits = $this->record_probe_hit( $ip );
+			$trip_key = self::PROBE_TRIP_TRANSIENT . md5( $bucket );
+
+			if ( ! get_transient( $trip_key ) ) {
+				$hits = $this->record_probe_hit( $bucket );
 
 				if ( $hits < self::PROBE_THRESHOLD ) {
 					$this->log_throttled(
@@ -461,7 +644,7 @@ class ADC_Security_Firewall_Rules {
 					return;
 				}
 
-				set_transient( self::PROBE_TRIP_TRANSIENT . md5( $ip ), 1, self::PROBE_RETRY_AFTER );
+				set_transient( $trip_key, 1, self::PROBE_RETRY_AFTER );
 
 				$this->log_throttled(
 					self::RULE_PROBE,
@@ -586,40 +769,59 @@ class ADC_Security_Firewall_Rules {
 	}
 
 	/**
-	 * Add one probe 404 to the IP's sliding window.
+	 * Add one timestamp to a transient-backed sliding window.
 	 *
-	 * @param string $ip Client IP.
-	 * @return int Probe 404s from this IP in the window, including this one. The window is cleared when the threshold is reached.
+	 * Deletes the transient once $threshold is reached so the next cycle starts fresh.
+	 *
+	 * @param string $key        Transient key.
+	 * @param int    $window     Window length in seconds.
+	 * @param int    $threshold  Count that resets the window.
+	 * @param int    $max_stamps Maximum timestamps kept in the transient.
+	 * @return int Hits inside the window, including this one.
 	 */
-	private function record_probe_hit( $ip ) {
-		$key    = self::PROBE_HITS_TRANSIENT . md5( $ip );
+	private function record_window_hit( $key, $window, $threshold, $max_stamps ) {
 		$now    = time();
 		$stamps = get_transient( $key );
 		$stamps = is_array( $stamps ) ? $stamps : array();
 
 		$stamps[] = $now;
-		$stamps   = array_slice( $stamps, -self::PROBE_MAX_STAMPS );
+		$stamps   = array_slice( $stamps, -(int) $max_stamps );
 
 		$hits = 0;
 		foreach ( $stamps as $stamp ) {
-			if ( (int) $stamp >= $now - self::PROBE_WINDOW ) {
+			if ( is_numeric( $stamp ) && (int) $stamp >= $now - $window && (int) $stamp <= $now ) {
 				++$hits;
 			}
 		}
 
-		if ( $hits >= self::PROBE_THRESHOLD ) {
+		if ( $hits >= $threshold ) {
 			delete_transient( $key );
 			return $hits;
 		}
 
-		set_transient( $key, $stamps, self::PROBE_WINDOW );
+		set_transient( $key, $stamps, $window );
 
 		return $hits;
 	}
 
 	/**
-	 * Log a generic-rule match at most once per minute per IP and rule, so a
-	 * scanner cannot flood the Activity log. The first match is always logged.
+	 * Add one probe 404 to the bucket's sliding window.
+	 *
+	 * @param string $bucket Client IP bucket id (from ADC_Security_Ip::bucket_id()).
+	 * @return int Probe 404s from this bucket in the window, including this one. The window is cleared when the threshold is reached.
+	 */
+	private function record_probe_hit( $bucket ) {
+		return $this->record_window_hit(
+			self::PROBE_HITS_TRANSIENT . md5( (string) $bucket ),
+			self::PROBE_WINDOW,
+			self::PROBE_THRESHOLD,
+			self::PROBE_MAX_STAMPS
+		);
+	}
+
+	/**
+	 * Log a generic-rule match at most once per minute per IP bucket and rule,
+	 * so a scanner cannot flood the Activity log. The first match is always logged.
 	 *
 	 * @param string $rule_id     Generic rule id.
 	 * @param array  $hit         Hit array (target, value, detail).
@@ -630,7 +832,8 @@ class ADC_Security_Firewall_Rules {
 	 * @param bool   $force       Log even inside the throttle window.
 	 */
 	private function log_throttled( $rule_id, array $hit, $action, $fingerprint, $ip, $reason, $force = false ) {
-		$key = self::LOG_THROTTLE_KEY . md5( $rule_id . '|' . $ip );
+		$bucket = ADC_Security_Ip::bucket_id( $ip );
+		$key    = self::LOG_THROTTLE_KEY . md5( $rule_id . '|' . ( '' !== $bucket ? $bucket : (string) $ip ) );
 
 		if ( ! $force && get_transient( $key ) ) {
 			return;
@@ -754,6 +957,50 @@ class ADC_Security_Firewall_Rules {
 	}
 
 	/**
+	 * @param WP $wp WordPress environment instance.
+	 * @return array|null
+	 */
+	public function find_page_template_traversal_in_wp( $wp ) {
+		if ( ! is_object( $wp ) || ! isset( $wp->query_vars ) || ! is_array( $wp->query_vars ) ) {
+			return null;
+		}
+
+		if ( ! isset( $wp->query_vars['pagename'] ) || ! is_string( $wp->query_vars['pagename'] ) ) {
+			return null;
+		}
+
+		$value = wp_unslash( $wp->query_vars['pagename'] );
+
+		if ( ! ADC_Security_Firewall_Matchers::contains_traversal( $value ) ) {
+			return null;
+		}
+
+		return array(
+			'target' => 'pagename',
+			'value'  => $value,
+			'detail' => 'page-template path traversal',
+		);
+	}
+
+	/**
+	 * @param string $content Raw (unslashed) comment text.
+	 * @return array|null Hit carrying only the matched escape, never the comment text.
+	 */
+	public function find_comment_shortcode_escape( $content ) {
+		$escape = ADC_Security_Firewall_Matchers::find_shortcode_escape( $content );
+
+		if ( null === $escape ) {
+			return null;
+		}
+
+		return array(
+			'target' => 'comment_content',
+			'value'  => $escape,
+			'detail' => 'Shortcode attribute escape ' . $escape,
+		);
+	}
+
+	/**
 	 * @return array|null
 	 */
 	public function find_author_query_injection() {
@@ -807,9 +1054,9 @@ class ADC_Security_Firewall_Rules {
 			return null;
 		}
 
-		$route = self::request_route( $request );
+		$route = self::batch_route_hit( $request );
 
-		if ( ! ADC_Security_Firewall_Matchers::is_batch_route( $route ) ) {
+		if ( '' === $route ) {
 			return null;
 		}
 
@@ -825,21 +1072,78 @@ class ADC_Security_Firewall_Rules {
 	 * @return array|null
 	 */
 	public function find_author_exclude( $request ) {
-		$violation = self::author_exclude_violation( (array) $request->get_params() );
-
-		if ( null === $violation && ADC_Security_Firewall_Matchers::is_batch_route( self::request_route( $request ) ) ) {
-			$violation = self::batch_author_exclude_violation( $request );
+		foreach ( self::rest_param_bags( $request ) as $bag ) {
+			$hit = self::author_bag_violation( $bag );
+			if ( null !== $hit ) {
+				return $hit;
+			}
 		}
 
-		if ( null === $violation ) {
-			return null;
+		if ( '' !== self::batch_route_hit( $request ) ) {
+			$hit = self::batch_author_violation( $request );
+			if ( null !== $hit ) {
+				return $hit;
+			}
 		}
 
-		return array(
-			'target' => 'author_exclude',
-			'value'  => $violation,
-			'detail' => 'author_exclude is not a plain list of integer IDs',
-		);
+		return null;
+	}
+
+	/**
+	 * Separate query, body and JSON parameter bags from a REST request so a
+	 * benign body cannot mask a malicious query string (or vice versa).
+	 *
+	 * @param WP_REST_Request $request Current request.
+	 * @return array<int,array>
+	 */
+	private static function rest_param_bags( $request ) {
+		$bags = array();
+
+		foreach ( array( 'get_query_params', 'get_body_params', 'get_json_params' ) as $method ) {
+			if ( method_exists( $request, $method ) ) {
+				$bag = $request->$method();
+				if ( is_array( $bag ) && ! empty( $bag ) ) {
+					$bags[] = $bag;
+				}
+			}
+		}
+
+		if ( method_exists( $request, 'get_params' ) ) {
+			$merged = $request->get_params();
+			if ( is_array( $merged ) && ! empty( $merged ) ) {
+				$bags[] = $merged;
+			}
+		}
+
+		return $bags;
+	}
+
+	/**
+	 * Check one parameter bag for author__in / author__not_in injection or an
+	 * invalid author_exclude list. Valid integer lists and REST "author" pass.
+	 *
+	 * @param array $params Single parameter bag.
+	 * @return array|null
+	 */
+	private static function author_bag_violation( array $params ) {
+		if ( ADC_Security_Firewall_Matchers::contains_author_injection_arg( $params ) ) {
+			return array(
+				'target' => 'author__not_in',
+				'value'  => self::first_author_arg( $params ),
+				'detail' => 'WP_Query author argument injection',
+			);
+		}
+
+		$violation = self::author_exclude_violation( $params );
+		if ( null !== $violation ) {
+			return array(
+				'target' => 'author_exclude',
+				'value'  => $violation,
+				'detail' => 'author_exclude is not a plain list of integer IDs',
+			);
+		}
+
+		return null;
 	}
 
 	/**
@@ -863,41 +1167,54 @@ class ADC_Security_Firewall_Rules {
 	}
 
 	/**
-	 * Check author_exclude on every sub-request of a /batch/v1 call.
+	 * Check author_exclude and author__in/author__not_in on every sub-request
+	 * of a /batch/v1 call, validating path query and body separately.
 	 *
 	 * @param WP_REST_Request $request Batch request.
-	 * @return string|null
+	 * @return array|null
 	 */
-	private static function batch_author_exclude_violation( $request ) {
-		$requests = $request->get_param( 'requests' );
+	private static function batch_author_violation( $request ) {
+		$request_lists = array();
 
-		if ( ! is_array( $requests ) ) {
-			return null;
+		foreach ( self::rest_param_bags( $request ) as $bag ) {
+			if ( isset( $bag['requests'] ) && is_array( $bag['requests'] ) ) {
+				$request_lists[] = $bag['requests'];
+			}
 		}
 
-		foreach ( $requests as $sub_request ) {
-			if ( ! is_array( $sub_request ) ) {
-				continue;
+		if ( empty( $request_lists ) && method_exists( $request, 'get_param' ) ) {
+			$fallback = $request->get_param( 'requests' );
+			if ( is_array( $fallback ) ) {
+				$request_lists[] = $fallback;
 			}
+		}
 
-			$params = array();
-
-			if ( isset( $sub_request['path'] ) && is_string( $sub_request['path'] ) ) {
-				$query = (string) wp_parse_url( $sub_request['path'], PHP_URL_QUERY );
-
-				if ( '' !== $query ) {
-					parse_str( $query, $params );
+		foreach ( $request_lists as $requests ) {
+			foreach ( $requests as $sub_request ) {
+				if ( ! is_array( $sub_request ) ) {
+					continue;
 				}
-			}
 
-			if ( isset( $sub_request['body'] ) && is_array( $sub_request['body'] ) ) {
-				$params = array_merge( $params, $sub_request['body'] );
-			}
+				if ( isset( $sub_request['path'] ) && is_string( $sub_request['path'] ) ) {
+					$query = (string) wp_parse_url( $sub_request['path'], PHP_URL_QUERY );
 
-			$violation = self::author_exclude_violation( $params );
+					if ( '' !== $query ) {
+						$query_params = array();
+						parse_str( $query, $query_params );
 
-			if ( null !== $violation ) {
-				return $violation;
+						$hit = self::author_bag_violation( $query_params );
+						if ( null !== $hit ) {
+							return $hit;
+						}
+					}
+				}
+
+				if ( isset( $sub_request['body'] ) && is_array( $sub_request['body'] ) ) {
+					$hit = self::author_bag_violation( $sub_request['body'] );
+					if ( null !== $hit ) {
+						return $hit;
+					}
+				}
 			}
 		}
 
@@ -905,21 +1222,27 @@ class ADC_Security_Firewall_Rules {
 	}
 
 	/**
-	 * Route the request addresses: ?rest_route= first, then the REQUEST_URI /wp-json/ path,
-	 * then the route WordPress resolved.
+	 * Return the matched batch route when either WordPress's resolved route
+	 * ($request->get_route(), authoritative for $_POST['rest_route']) or the
+	 * URL-derived route is the REST batch route; otherwise ''.
 	 *
 	 * @param WP_REST_Request $request Current request.
 	 * @return string
 	 */
-	private static function request_route( $request ) {
-		$path = isset( $_SERVER['REQUEST_URI'] ) ? wp_unslash( $_SERVER['REQUEST_URI'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Parsed by the matcher, never output.
-		$route = ADC_Security_Firewall_Matchers::rest_route_from_request( $_GET, is_string( $path ) ? $path : '' ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Request screening.
-
-		if ( '' === $route ) {
-			$route = (string) $request->get_route();
+	private static function batch_route_hit( $request ) {
+		$resolved = (string) $request->get_route();
+		if ( ADC_Security_Firewall_Matchers::is_batch_route( $resolved ) ) {
+			return $resolved;
 		}
 
-		return $route;
+		$path      = isset( $_SERVER['REQUEST_URI'] ) ? wp_unslash( $_SERVER['REQUEST_URI'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Parsed by the matcher, never output.
+		$url_route = ADC_Security_Firewall_Matchers::rest_route_from_request( $_GET, is_string( $path ) ? $path : '' ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Request screening.
+
+		if ( '' !== $url_route && ADC_Security_Firewall_Matchers::is_batch_route( $url_route ) ) {
+			return $url_route;
+		}
+
+		return '';
 	}
 
 	// -------------------------------------------------------------------------
@@ -1001,9 +1324,13 @@ class ADC_Security_Firewall_Rules {
 			$reason = 'Safe mode: this rule only monitors until ' . self::safe_mode_until_label( $options, $rule_id ) . '.';
 		}
 
-		if ( 'block' === $action && self::has_legitimacy_signals() && $this->record_legitimate_block( $rule_id ) ) {
+		// Only verified logged-in sessions can count toward safe mode; never downgrade a logged-out visitor.
+		$user_id = $logged_in ? self::current_user_id() : 0;
+
+		if ( 'block' === $action && $logged_in && $user_id > 0 && $this->record_legitimate_block( $rule_id, $user_id ) ) {
 			$until = time() + self::SAFE_MODE_DURATION;
 
+			$options['safe_mode']             = self::prune_safe_mode( $options['safe_mode'] );
 			$options['safe_mode'][ $rule_id ] = $until;
 			update_option( self::OPTION_NAME, $options, false );
 			$this->options_cache = $options;
@@ -1017,12 +1344,12 @@ class ADC_Security_Firewall_Rules {
 					'rule_id' => $rule_id,
 					'cve'     => (string) $rule['cve'],
 					'until'   => $until,
-					'reason'  => sprintf( 'The rule blocked legitimate-looking traffic %d times within %d seconds.', self::SAFE_MODE_LIMIT, self::SAFE_MODE_WINDOW ),
+					'reason'  => sprintf( 'The rule blocked verified logged-in traffic %d times within %d seconds.', self::SAFE_MODE_LIMIT, self::SAFE_MODE_WINDOW ),
 				)
 			);
 
 			$action = 'monitor';
-			$reason = 'Safe mode: this rule switched to monitor for 24 hours after repeated blocks of legitimate-looking traffic.';
+			$reason = 'Safe mode: this rule switched to monitor for 24 hours after repeated blocks of verified logged-in traffic.';
 		}
 
 		$this->log_match( $rule, $hit, $action, $fingerprint, $ip, $reason );
@@ -1140,52 +1467,68 @@ class ADC_Security_Firewall_Rules {
 	}
 
 	/**
-	 * Whether the request looks like real use: a logged-in cookie, or a
-	 * Referer from this site.
+	 * Remove expired entries from a safe_mode map.
 	 *
-	 * @return bool
+	 * @param array    $safe_mode rule_id => expiry Unix timestamp.
+	 * @param int|null $now       Current Unix timestamp (defaults to time()).
+	 * @return array<string,int>
 	 */
-	private static function has_legitimacy_signals() {
-		foreach ( array_keys( $_COOKIE ) as $name ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read only to detect a session.
-			if ( 0 === strpos( (string) $name, 'wordpress_logged_in_' ) ) {
-				return true;
+	public static function prune_safe_mode( array $safe_mode, $now = null ) {
+		$now     = null === $now ? time() : (int) $now;
+		$cleaned = array();
+
+		foreach ( $safe_mode as $rule_id => $until ) {
+			if ( is_string( $rule_id ) && (int) $until > $now ) {
+				$cleaned[ $rule_id ] = (int) $until;
 			}
 		}
 
-		$referer = isset( $_SERVER['HTTP_REFERER'] ) ? wp_unslash( $_SERVER['HTTP_REFERER'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Host comparison only.
-		if ( ! is_string( $referer ) || '' === $referer ) {
-			return false;
-		}
-
-		$referer_host = strtolower( (string) wp_parse_url( $referer, PHP_URL_HOST ) );
-		$site_host    = strtolower( (string) wp_parse_url( home_url(), PHP_URL_HOST ) );
-
-		return '' !== $referer_host && $referer_host === $site_host;
+		return $cleaned;
 	}
 
 	/**
-	 * Record one legitimate-looking block; true when safe mode should start.
+	 * Clear active safe mode for one rule (and prune any expired entries).
 	 *
 	 * @param string $rule_id Rule id.
-	 * @return bool
+	 * @return bool False when the rule id is unknown.
 	 */
-	private function record_legitimate_block( $rule_id ) {
-		$key    = self::STREAK_TRANSIENT . md5( (string) $rule_id );
-		$stamps = get_transient( $key );
-		$stamps = is_array( $stamps ) ? $stamps : array();
-		$now    = time();
-
-		$stamps[] = $now;
-		$stamps   = array_slice( $stamps, -self::SAFE_MODE_MAX_STAMPS );
-
-		if ( ADC_Security_Firewall_Engine::should_enter_safe_mode( $stamps, $now, self::SAFE_MODE_LIMIT, self::SAFE_MODE_WINDOW ) ) {
-			delete_transient( $key );
-			return true;
+	public static function clear_safe_mode( $rule_id ) {
+		if ( ! is_string( $rule_id ) || ! in_array( $rule_id, ADC_Security_Firewall_Registry::get_rule_ids(), true ) ) {
+			return false;
 		}
 
-		set_transient( $key, $stamps, self::SAFE_MODE_WINDOW );
+		$options              = self::get_options();
+		$options['safe_mode'] = self::prune_safe_mode( $options['safe_mode'] );
+		unset( $options['safe_mode'][ $rule_id ] );
 
-		return false;
+		update_option( self::OPTION_NAME, $options, false );
+
+		return true;
+	}
+
+	/**
+	 * @return int Current verified user id, or 0 when logged out.
+	 */
+	private static function current_user_id() {
+		return function_exists( 'get_current_user_id' ) ? (int) get_current_user_id() : 0;
+	}
+
+	/**
+	 * Record one verified logged-in block for a user; true when safe mode should start.
+	 *
+	 * @param string $rule_id Rule id.
+	 * @param int    $user_id Verified user id.
+	 * @return bool
+	 */
+	private function record_legitimate_block( $rule_id, $user_id ) {
+		$hits = $this->record_window_hit(
+			self::STREAK_TRANSIENT . md5( (string) $rule_id . '|' . (int) $user_id ),
+			self::SAFE_MODE_WINDOW,
+			self::SAFE_MODE_LIMIT,
+			self::SAFE_MODE_MAX_STAMPS
+		);
+
+		return $hits >= self::SAFE_MODE_LIMIT;
 	}
 
 	// -------------------------------------------------------------------------
@@ -1408,7 +1751,7 @@ class ADC_Security_Firewall_Rules {
 			}
 		}
 
-		$safe_mode_triggered = ! empty( $options['safe_mode'] );
+		$safe_mode_triggered = ! empty( self::prune_safe_mode( $options['safe_mode'] ) );
 
 		if ( $options['enabled'] && $applicable > 0 && $off === $applicable ) {
 			$status      = 'critical';

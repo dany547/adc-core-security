@@ -297,7 +297,13 @@ $check( in_array( "'unsafe-eval'", $dynamic['script-src'], true ), 'Dynamic mode
 $report = $policy->build_generated( array(), array(), array(), false, 'https://example.com/csp-report' );
 $check( substr( $report, -strlen( 'report-uri https://example.com/csp-report;' ) ) === 'report-uri https://example.com/csp-report;', 'report-uri was not appended.' );
 
-foreach ( array( 'javascript:alert(1)', "'self'", "https://a.com; script-src *", "https://a.com\r\nSet-Cookie: x=1", '/relative' ) as $bad_report ) {
+// Plain permalinks use ?rest_route=... in the plugin's own report endpoint.
+$plain_report = 'http://example.com/?rest_route=/adc-security/v1/csp-report';
+$report       = $policy->build_generated( array(), array(), array(), false, $plain_report );
+$check( substr( $report, -strlen( 'report-uri ' . $plain_report . ';' ) ) === 'report-uri ' . $plain_report . ';', 'report-uri with a query string was dropped on plain permalinks.' );
+$check( $plain_report === ADC_Security_Csp_Policy::sanitize_report_uri( $plain_report ), 'sanitize_report_uri() rejected the plugin report URL.' );
+
+foreach ( array( 'javascript:alert(1)', "'self'", "https://a.com; script-src *", "https://a.com\r\nSet-Cookie: x=1", '/relative', 'https://a.com/?x=1; script-src *', 'https://a.com/?x=1,https://b.com', 'https://a.com/?x=1"', 'https://a.com/?x=1#frag' ) as $bad_report ) {
 	$check( false === strpos( $policy->build_generated( array(), array(), array(), false, $bad_report ), 'report-uri' ), 'Unsafe report-uri was accepted: ' . var_export( $bad_report, true ) );
 }
 

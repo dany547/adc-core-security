@@ -102,8 +102,8 @@ class ADC_Security_Csp_Policy {
 		$parts[] = "form-action 'self'";
 		$parts[] = "object-src 'none'";
 
-		$report = self::sanitize_source( $report_uri );
-		if ( '' !== $report && ( 0 === stripos( $report, 'https://' ) || 0 === stripos( $report, 'http://' ) ) ) {
+		$report = self::sanitize_report_uri( $report_uri );
+		if ( '' !== $report ) {
 			$parts[] = 'report-uri ' . $report;
 		}
 
@@ -342,6 +342,55 @@ class ADC_Security_Csp_Policy {
 				),
 			),
 		);
+	}
+
+	/**
+	 * Validate a CSP report-uri target URL.
+	 *
+	 * A report URL is not a source expression: on sites with plain permalinks the
+	 * plugin's own endpoint carries a query string (?rest_route=...), which
+	 * sanitize_source() rejects because spaces and quotes are unsafe there.
+	 *
+	 * @param mixed $uri Candidate report URI.
+	 * @return string The URI, or '' when invalid.
+	 */
+	public static function sanitize_report_uri( $uri ) {
+		if ( ! is_string( $uri ) || '' === $uri ) {
+			return '';
+		}
+
+		if ( preg_match( '/[\x00-\x20\x7F-\xFF;,"<>\\\\\'`{}|^#]/', $uri ) ) {
+			return '';
+		}
+
+		$parts = parse_url( $uri );
+		if ( ! is_array( $parts ) || empty( $parts['scheme'] ) || empty( $parts['host'] ) ) {
+			return '';
+		}
+
+		$scheme = strtolower( $parts['scheme'] );
+		if ( ! in_array( $scheme, array( 'http', 'https' ), true ) ) {
+			return '';
+		}
+
+		$base = $scheme . '://' . $parts['host'];
+		if ( isset( $parts['port'] ) ) {
+			$base .= ':' . (int) $parts['port'];
+		}
+		$path = isset( $parts['path'] ) ? $parts['path'] : '';
+		if ( '' === self::sanitize_source( $base . $path ) ) {
+			return '';
+		}
+
+		if ( isset( $parts['query'] ) && ! preg_match( '/^[A-Za-z0-9._~!$&()*+=:@%\/?-]*$/', $parts['query'] ) ) {
+			return '';
+		}
+
+		if ( isset( $parts['fragment'] ) ) {
+			return '';
+		}
+
+		return $uri;
 	}
 
 	/**

@@ -261,7 +261,10 @@ class ADC_Security_Csp_Admin {
 		$source    = isset( $_POST['source'] ) && is_string( $_POST['source'] ) ? sanitize_text_field( wp_unslash( $_POST['source'] ) ) : '';
 		$clean     = ADC_Security_Csp_Policy::sanitize_source( $source );
 
-		if ( in_array( $directive, ADC_Security_Csp_Policy::get_directives(), true ) && '' !== $clean ) {
+		// Browsers report script-src-elem or style-src-attr; the policy sets their parent directive.
+		$directive = preg_replace( '/^(script-src|style-src)-(?:elem|attr)$/', '$1', $directive );
+
+		if ( in_array( $directive, ADC_Security_Csp_Policy::get_directives(), true ) && '' !== $clean && $this->is_csp_source_acceptable( $clean ) ) {
 			$options = get_option( ADC_Security_Settings::OPTION_NAME, array() );
 			if ( ! is_array( $options ) ) {
 				$options = array();
@@ -269,7 +272,12 @@ class ADC_Security_Csp_Admin {
 			list( $options ) = $this->add_csp_extra_source( $options, $directive, $clean );
 			update_option( ADC_Security_Settings::OPTION_NAME, $options );
 
-			add_settings_error( ADC_Security_Settings::OPTION_NAME, 'adc_security_csp_allowed', esc_html( 'Allowed ' . $clean . ' for ' . $directive . '. Reports for it will stop once the new policy is in use.' ), 'updated' );
+			$saved = get_option( ADC_Security_Settings::OPTION_NAME, array() );
+			if ( $this->has_csp_extra_source( $saved, $directive, $clean ) ) {
+				add_settings_error( ADC_Security_Settings::OPTION_NAME, 'adc_security_csp_allowed', esc_html( 'Allowed ' . $clean . ' for ' . $directive . '. Reports for it will stop once the new policy is in use.' ), 'updated' );
+			} else {
+				add_settings_error( ADC_Security_Settings::OPTION_NAME, 'adc_security_csp_allow_failed', esc_html__( 'That source could not be allowed.', 'adc-security' ), 'error' );
+			}
 		} else {
 			add_settings_error( ADC_Security_Settings::OPTION_NAME, 'adc_security_csp_allow_failed', esc_html__( 'That source could not be allowed.', 'adc-security' ), 'error' );
 		}
@@ -330,6 +338,23 @@ class ADC_Security_Csp_Admin {
 		$all[ $directive ]            = array_values( $extra );
 		$options['csp_extra_sources'] = $all;
 		return array( $options, true );
+	}
+
+	/**
+	 * Whether a stored options array contains a source for a directive.
+	 *
+	 * @param mixed  $options   Plugin options.
+	 * @param string $directive Directive name.
+	 * @param string $source    Sanitised source.
+	 * @return bool
+	 */
+	private function has_csp_extra_source( $options, $directive, $source ) {
+		if ( ! is_array( $options ) ) {
+			return false;
+		}
+		$all   = $this->get_option_array( $options, 'csp_extra_sources' );
+		$extra = $this->get_option_array( $all, $directive );
+		return in_array( $source, $extra, true );
 	}
 
 	/**
@@ -436,9 +461,9 @@ class ADC_Security_Csp_Admin {
 		$directives = ADC_Security_Csp_Policy::get_directives();
 		$options    = get_option( ADC_Security_Settings::OPTION_NAME, array() );
 		$options    = is_array( $options ) ? $options : array();
-		$added      = 0;
-		$skipped    = 0;
-		$selected   = 0;
+		$added_sources = array();
+		$skipped       = 0;
+		$selected      = 0;
 
 		foreach ( $posted as $directive => $sources ) {
 			$directive = sanitize_text_field( (string) $directive );
@@ -456,7 +481,7 @@ class ADC_Security_Csp_Admin {
 				}
 				list( $options, $was_added ) = $this->add_csp_extra_source( $options, $directive, $clean );
 				if ( $was_added ) {
-					$added++;
+					$added_sources[] = array( $directive, $clean );
 				}
 			}
 		}
@@ -464,14 +489,34 @@ class ADC_Security_Csp_Admin {
 		if ( 0 === $selected ) {
 			add_settings_error( ADC_Security_Settings::OPTION_NAME, 'adc_security_csp_apply_none', esc_html__( 'No sources were selected.', 'adc-security' ), 'error' );
 		} else {
-			if ( $added > 0 ) {
+			$confirmed = 0;
+			if ( ! empty( $added_sources ) ) {
 				update_option( ADC_Security_Settings::OPTION_NAME, $options );
+				$saved = get_option( ADC_Security_Settings::OPTION_NAME, array() );
+				foreach ( $added_sources as $pair ) {
+					if ( $this->has_csp_extra_source( $saved, $pair[0], $pair[1] ) ) {
+						$confirmed++;
+					}
+				}
 			}
-			$message = $added > 0 ? sprintf( '%d sources added', $added ) : 'No new sources were added.';
+
+			if ( empty( $added_sources ) ) {
+				$message = 'No new sources were added.';
+				$type    = 'updated';
+			} elseif ( $confirmed === count( $added_sources ) ) {
+				$message = sprintf( '%d sources added', $confirmed );
+				$type    = 'updated';
+			} elseif ( $confirmed > 0 ) {
+				$message = sprintf( '%d of %d sources added; the rest could not be saved.', $confirmed, count( $added_sources ) );
+				$type    = 'error';
+			} else {
+				$message = 'The selected sources could not be saved.';
+				$type    = 'error';
+			}
 			if ( $skipped > 0 ) {
 				$message .= sprintf( ' %d skipped: not valid, not allowed on this site, or fixed by the plugin.', $skipped );
 			}
-			add_settings_error( ADC_Security_Settings::OPTION_NAME, 'adc_security_csp_applied', esc_html( $message ), 'updated' );
+			add_settings_error( ADC_Security_Settings::OPTION_NAME, 'adc_security_csp_applied', esc_html( $message ), $type );
 		}
 
 		$this->redirect_csp_notice();

@@ -72,34 +72,57 @@ class ADC_Security_Ip {
 	/**
 	 * Pure decision behind is_client_ip_reliable(), so it can be tested offline.
 	 *
+	 * Trade-off: when no trusted proxy header is configured, any client-supplied
+	 * forwarding header causes this to return false so sites behind an
+	 * unconfigured CDN/proxy downgrade IP-based rules to monitor instead of
+	 * blocking all visitors as one IP. Callers must treat this result as
+	 * request-scoped and never persist it to the database.
+	 *
 	 * @param array    $server  Server variables (REMOTE_ADDR and HTTP_* headers).
 	 * @param string   $header  Configured trusted proxy header, or '' when not set.
 	 * @param string[] $proxies Trusted proxy IPs/CIDRs.
-	 * @return bool False when a forwarding header is present but cannot be trusted.
+	 * @return bool False when a forwarding header is present but cannot be trusted,
+	 *              or when a configured proxy header is missing/unusable.
 	 */
 	public static function evaluate_client_ip_reliability( array $server, $header, array $proxies ) {
 		$forwarding_keys = array( 'HTTP_CF_CONNECTING_IP', 'HTTP_X_FORWARDED_FOR', 'HTTP_X_REAL_IP', 'HTTP_TRUE_CLIENT_IP' );
-		$forwarded       = false;
+		$header          = trim( (string) $header );
+		$configured_key  = '' !== $header ? 'HTTP_' . str_replace( '-', '_', strtoupper( $header ) ) : '';
+
+		if ( '' !== $configured_key ) {
+			$remote             = isset( $server['REMOTE_ADDR'] ) ? self::sanitize_ip( $server['REMOTE_ADDR'] ) : '';
+			$has_configured     = ! empty( $server[ $configured_key ] ) && is_string( $server[ $configured_key ] );
+			$from_trusted_proxy = '' !== $remote && self::ip_matches_any( $remote, $proxies );
+
+			$has_any_forwarding = $has_configured;
+			if ( ! $has_any_forwarding ) {
+				foreach ( $forwarding_keys as $key ) {
+					if ( ! empty( $server[ $key ] ) ) {
+						$has_any_forwarding = true;
+						break;
+					}
+				}
+			}
+
+			if ( ! $has_any_forwarding && ! $from_trusted_proxy ) {
+				return true;
+			}
+
+			if ( ! $has_configured || ! $from_trusted_proxy ) {
+				return false;
+			}
+
+			return '' !== self::resolve_forwarded_ip( $server[ $configured_key ], $proxies );
+		}
+
 		foreach ( $forwarding_keys as $key ) {
 			if ( ! empty( $server[ $key ] ) ) {
-				$forwarded = true;
-				break;
+				// A forwarding header arrived but no proxy is trusted to set it.
+				return false;
 			}
 		}
 
-		if ( ! $forwarded ) {
-			return true;
-		}
-
-		// A forwarding header arrived but no proxy is trusted to set it.
-		if ( '' === trim( (string) $header ) ) {
-			return false;
-		}
-
-		// The header is only believed when the direct connection really comes from a trusted proxy.
-		$remote = isset( $server['REMOTE_ADDR'] ) ? self::sanitize_ip( $server['REMOTE_ADDR'] ) : '';
-
-		return '' !== $remote && self::ip_matches_any( $remote, $proxies );
+		return true;
 	}
 
 	/**
@@ -131,12 +154,76 @@ class ADC_Security_Ip {
 	}
 
 	/**
+	 * Pack an IP address into raw binary bytes, unwrapping IPv4-mapped IPv6
+	 * addresses (::ffff:1.2.3.4) to their 4-byte IPv4 form.
+	 *
+	 * @param mixed $ip Raw IP address.
+	 * @return string|false 4-byte or 16-byte packed address, or false when invalid.
+	 */
+	private static function pack_ip( $ip ) {
+		if ( ! is_string( $ip ) ) {
+			return false;
+		}
+
+		$ip = trim( $ip );
+		if ( '' === $ip || ! filter_var( $ip, FILTER_VALIDATE_IP ) ) {
+			return false;
+		}
+
+		$packed = @inet_pton( $ip ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+		if ( false === $packed ) {
+			return false;
+		}
+
+		if ( 16 === strlen( $packed ) && "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff" === substr( $packed, 0, 12 ) ) {
+			return substr( $packed, 12, 4 );
+		}
+
+		return $packed;
+	}
+
+	/**
 	 * @param string $ip Raw value.
-	 * @return string Trimmed, validated IP, or ''.
+	 * @return string Canonical validated IP (IPv4-mapped IPv6 unwrapped to IPv4), or ''.
 	 */
 	private static function sanitize_ip( $ip ) {
-		$ip = trim( (string) $ip );
-		return filter_var( $ip, FILTER_VALIDATE_IP ) ? $ip : '';
+		$packed = self::pack_ip( (string) $ip );
+		if ( false === $packed ) {
+			return '';
+		}
+
+		$canonical = @inet_ntop( $packed ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+		return false !== $canonical ? $canonical : '';
+	}
+
+	/**
+	 * Stable per-client bucket identifier for rate-limit and probe transients.
+	 *
+	 * IPv4 addresses (including IPv4-mapped IPv6) are returned in canonical IPv4
+	 * form; IPv6 addresses are masked to their canonical /64 network text so
+	 * rotating host addresses inside one /64 shares a single bucket.
+	 *
+	 * @param mixed $ip Raw client IP.
+	 * @return string Canonical IPv4, canonical IPv6 /64 network text, or '' when invalid.
+	 */
+	public static function bucket_id( $ip ): string {
+		$packed = self::pack_ip( $ip );
+		if ( false === $packed ) {
+			return '';
+		}
+
+		if ( 4 === strlen( $packed ) ) {
+			$canonical = @inet_ntop( $packed ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+			return false !== $canonical ? $canonical : '';
+		}
+
+		if ( 16 === strlen( $packed ) ) {
+			$network   = substr( $packed, 0, 8 ) . "\x00\x00\x00\x00\x00\x00\x00\x00";
+			$canonical = @inet_ntop( $network ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+			return false !== $canonical ? $canonical . '/64' : '';
+		}
+
+		return '';
 	}
 
 	/**
@@ -184,10 +271,21 @@ class ADC_Security_Ip {
 				return false;
 			}
 
-			return $addr . '/' . $prefix;
+			$canonical = @inet_ntop( $packed ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+			if ( false === $canonical ) {
+				return false;
+			}
+
+			return $canonical . '/' . $prefix;
 		}
 
-		return filter_var( $rule, FILTER_VALIDATE_IP ) ? $rule : false;
+		$packed = self::pack_ip( $rule );
+		if ( false === $packed ) {
+			return false;
+		}
+
+		$canonical = @inet_ntop( $packed ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+		return false !== $canonical ? $canonical : false;
 	}
 
 	/**
@@ -301,12 +399,18 @@ class ADC_Security_Ip {
 	 * @return bool
 	 */
 	public static function ip_matches( $ip, $entry ) {
-		if ( '' === $entry ) {
+		if ( ! is_string( $entry ) || '' === $entry ) {
+			return false;
+		}
+
+		$ip_bin = self::pack_ip( $ip );
+		if ( false === $ip_bin ) {
 			return false;
 		}
 
 		if ( false === strpos( $entry, '/' ) ) {
-			return hash_equals( $entry, $ip );
+			$entry_bin = self::pack_ip( $entry );
+			return false !== $entry_bin && strlen( $entry_bin ) === strlen( $ip_bin ) && hash_equals( $entry_bin, $ip_bin );
 		}
 
 		list( $subnet, $mask_bits ) = explode( '/', $entry, 2 );
@@ -314,14 +418,17 @@ class ADC_Security_Ip {
 			return false;
 		}
 
-		$ip_bin     = @inet_pton( $ip ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
 		$subnet_bin = @inet_pton( $subnet ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
-		if ( false === $ip_bin || false === $subnet_bin || strlen( $ip_bin ) !== strlen( $subnet_bin ) ) {
+		if ( false === $subnet_bin || strlen( $ip_bin ) !== strlen( $subnet_bin ) ) {
 			return false;
 		}
 
-		$mask_bits  = min( (int) $mask_bits, strlen( $ip_bin ) * 8 );
-		$byte_count = intdiv( $mask_bits, 8 );
+		$mask_bits = (int) $mask_bits;
+		if ( $mask_bits > strlen( $ip_bin ) * 8 ) {
+			return false;
+		}
+
+		$byte_count    = intdiv( $mask_bits, 8 );
 		$bit_remainder = $mask_bits % 8;
 
 		if ( $byte_count > 0 && substr( $ip_bin, 0, $byte_count ) !== substr( $subnet_bin, 0, $byte_count ) ) {

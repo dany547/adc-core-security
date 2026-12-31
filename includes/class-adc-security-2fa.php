@@ -48,6 +48,9 @@ class ADC_Security_2fa {
 	 */
 	private static $instance = null;
 
+	private $profile_forms = array();
+	private $application_password_user_id = 0;
+
 	/**
 	 * @return self
 	 */
@@ -61,23 +64,27 @@ class ADC_Security_2fa {
 	private function __construct() {
 		add_action( 'show_user_profile', array( $this, 'render_profile_section' ) );
 		add_action( 'edit_user_profile', array( $this, 'render_profile_section' ) );
+		add_action( 'admin_footer', array( $this, 'render_profile_forms' ) );
 
 		add_action( 'admin_post_adc_security_2fa_generate', array( $this, 'handle_generate' ) );
 		add_action( 'admin_post_adc_security_2fa_confirm', array( $this, 'handle_confirm' ) );
 		add_action( 'admin_post_adc_security_2fa_disable', array( $this, 'handle_disable' ) );
 		add_action( 'admin_post_adc_security_2fa_regenerate_codes', array( $this, 'handle_regenerate_codes' ) );
 
-		// Priority 40: after captcha (20) and brute-force lockout (30) have
-		// already had a chance to reject the request.
-		add_filter( 'authenticate', array( $this, 'maybe_challenge_2fa' ), 40, 3 );
+		// Run after the core multisite spam check at priority 99.
+		add_filter( 'authenticate', array( $this, 'maybe_challenge_2fa' ), 100, 3 );
+		add_action( 'application_password_did_authenticate', array( $this, 'record_application_password_authentication' ) );
 		add_action( 'login_form_' . self::LOGIN_ACTION, array( $this, 'handle_2fa_challenge' ) );
 
-		add_action( 'admin_init', array( $this, 'enforce_grace_period' ) );
+		add_action( 'admin_init', array( $this, 'enforce_grace_period' ), 9 );
+		add_filter( 'woocommerce_prevent_admin_access', array( $this, 'allow_required_2fa_profile' ), 100 );
 
 		add_filter( 'wp_is_application_passwords_available_for_user', array( $this, 'maybe_block_application_passwords' ), 10, 2 );
 
 		add_filter( 'user_profile_update_errors', array( $this, 'validate_password_policy_profile' ), 10, 3 );
 		add_action( 'validate_password_reset', array( $this, 'validate_password_policy_reset' ), 10, 2 );
+		add_action( 'woocommerce_save_account_details_errors', array( $this, 'validate_account_password_policy' ), 10, 2 );
+		add_filter( 'woocommerce_process_registration_errors', array( $this, 'validate_registration_password_policy' ), 10, 3 );
 	}
 
 	// -------------------------------------------------------------------------
@@ -211,7 +218,7 @@ class ADC_Security_2fa {
 
 		if ( is_array( $hashes ) ) {
 			foreach ( $hashes as $index => $hash ) {
-				if ( wp_check_password( $code, $hash, $user_id ) ) {
+				if ( wp_check_password( $code, $hash ) ) {
 					unset( $hashes[ $index ] );
 					$hashes = array_values( $hashes );
 					update_user_meta( $user_id, self::META_RECOVERY_CODES, $hashes );
@@ -415,8 +422,8 @@ class ADC_Security_2fa {
 	}
 
 	// -------------------------------------------------------------------------
-	// Encryption (AUTH/SECURE_AUTH salts derive the key; rotating those salts
-	// invalidates stored secrets, same trade-off as any salt-derived secret).
+	// Encryption (AUTH/SECURE_AUTH salts derive the key; the key manager
+	// re-encrypts stored secrets when it rotates those salts).
 	//
 	// Current format ("v2"): key = HMAC-SHA256 over the salts, keyed with a
 	// fixed label. Ciphertext prefixes:
@@ -427,10 +434,79 @@ class ADC_Security_2fa {
 	// -------------------------------------------------------------------------
 
 	/**
+	 * @param string|null $auth        Replacement auth salt.
+	 * @param string|null $secure_auth Replacement secure_auth salt.
 	 * @return string 32-byte binary key (v2).
 	 */
-	private static function get_encryption_key() {
-		return hash_hmac( 'sha256', wp_salt( 'auth' ) . '|' . wp_salt( 'secure_auth' ), 'adc-security-totp-v2', true );
+	private static function get_encryption_key( $auth = null, $secure_auth = null ) {
+		return hash_hmac( 'sha256', ( $auth ?? wp_salt( 'auth' ) ) . '|' . ( $secure_auth ?? wp_salt( 'secure_auth' ) ), 'adc-security-totp-v2', true );
+	}
+
+	/**
+	 * Prepare replacement ciphertexts without changing user meta.
+	 *
+	 * @param array $new_values Replacement key/salt constants, keyed by name.
+	 * @return array|WP_Error
+	 */
+	public static function prepare_salt_rotation( array $new_values ) {
+		global $wpdb;
+		$rows = $wpdb->get_results(
+			$wpdb->prepare( "SELECT umeta_id, meta_value FROM {$wpdb->usermeta} WHERE meta_key IN (%s, %s)", self::META_SECRET, self::META_PENDING_SECRET )
+		);
+		if ( $wpdb->last_error ) {
+			return new WP_Error( 'adc_keys_2fa_read_failed', __( 'Two-factor secrets could not be read. No changes were made.', 'adc-security' ) );
+		}
+		if ( empty( $rows ) ) {
+			return array();
+		}
+
+		$seen = array( 'put your unique phrase here', __( 'put your unique phrase here' ) );
+		foreach ( array( 'SECRET_KEY', 'SECRET_SALT' ) as $legacy_name ) {
+			if ( defined( $legacy_name ) ) {
+				$seen[] = (string) constant( $legacy_name );
+			}
+		}
+		foreach ( ADC_Security_Keys::get_key_names() as $name ) {
+			if ( empty( $new_values[ $name ] ) || in_array( $new_values[ $name ], $seen, true ) ) {
+				return new WP_Error( 'adc_keys_2fa_invalid_salts', __( 'The security keys cannot be restored safely while two-factor secrets exist. The backup must contain eight distinct, non-empty literal keys and salts.', 'adc-security' ) );
+			}
+			$seen[] = $new_values[ $name ];
+		}
+
+		$auth        = apply_filters( 'salt', $new_values['AUTH_KEY'] . $new_values['AUTH_SALT'], 'auth' );
+		$secure_auth = apply_filters( 'salt', $new_values['SECURE_AUTH_KEY'] . $new_values['SECURE_AUTH_SALT'], 'secure_auth' );
+		$new_key     = self::get_encryption_key( $auth, $secure_auth );
+		$prepared    = array();
+		foreach ( $rows as $row ) {
+			$plain = self::decrypt( $row->meta_value );
+			if ( '' !== $plain ) {
+				$encrypted = self::encrypt( $plain, $new_key );
+				if ( '' === $encrypted ) {
+					return new WP_Error( 'adc_keys_2fa_encrypt_failed', __( 'Two-factor secrets could not be re-encrypted. No changes were made.', 'adc-security' ) );
+				}
+				$prepared[ (int) $row->umeta_id ] = $encrypted;
+			}
+		}
+		return $prepared;
+	}
+
+	/**
+	 * Save replacement ciphertexts after the configuration file is written.
+	 *
+	 * @param array $prepared Replacement ciphertexts, keyed by user meta ID.
+	 * @return true|WP_Error
+	 */
+	public static function apply_salt_rotation( array $prepared ) {
+		$failed = false;
+		foreach ( $prepared as $meta_id => $encrypted ) {
+			if ( ! update_metadata_by_mid( 'user', $meta_id, $encrypted ) ) {
+				$failed = true;
+			}
+		}
+		if ( $failed ) {
+			return new WP_Error( 'adc_keys_2fa_update_failed', __( 'The configuration file changed, but some two-factor secrets could not be saved.', 'adc-security' ) );
+		}
+		return true;
 	}
 
 	/**
@@ -451,23 +527,25 @@ class ADC_Security_2fa {
 	}
 
 	/**
-	 * @param string $plaintext
+	 * @param string      $plaintext Secret to encrypt.
+	 * @param string|null $key       Optional replacement v2 key.
 	 * @return string
 	 */
-	public static function encrypt( $plaintext ) {
+	public static function encrypt( $plaintext, $key = null ) {
+		$key = $key ?? self::get_encryption_key();
 		if ( function_exists( 'sodium_crypto_secretbox' ) ) {
-			return self::encrypt_sodium_v2( $plaintext );
+			return self::encrypt_sodium_v2( $plaintext, $key );
 		}
-		return self::encrypt_openssl_v2( $plaintext );
+		return self::encrypt_openssl_v2( $plaintext, $key );
 	}
 
 	/**
 	 * @param string $plaintext
 	 * @return string
 	 */
-	private static function encrypt_sodium_v2( $plaintext ) {
+	private static function encrypt_sodium_v2( $plaintext, $key ) {
 		$nonce      = random_bytes( SODIUM_CRYPTO_SECRETBOX_NONCEBYTES );
-		$ciphertext = sodium_crypto_secretbox( $plaintext, $nonce, self::get_encryption_key() );
+		$ciphertext = sodium_crypto_secretbox( $plaintext, $nonce, $key );
 		return 'sodium2:' . base64_encode( $nonce . $ciphertext ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode
 	}
 
@@ -475,19 +553,22 @@ class ADC_Security_2fa {
 	 * @param string $plaintext
 	 * @return string
 	 */
-	private static function encrypt_openssl_v2( $plaintext ) {
-		$key        = self::get_encryption_key();
+	private static function encrypt_openssl_v2( $plaintext, $key ) {
 		$iv         = random_bytes( 16 );
 		$ciphertext = openssl_encrypt( $plaintext, 'aes-256-cbc', $key, OPENSSL_RAW_DATA, $iv );
+		if ( false === $ciphertext ) {
+			return '';
+		}
 		$tag        = hash_hmac( 'sha256', $iv . $ciphertext, self::get_mac_key( $key ), true );
 		return 'openssl2:' . base64_encode( $iv . $ciphertext . $tag ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode
 	}
 
 	/**
-	 * @param string $encoded
+	 * @param string      $encoded Stored ciphertext.
+	 * @param string|null $key     Optional key for the stored format.
 	 * @return string Decrypted plaintext, or '' on any failure.
 	 */
-	public static function decrypt( $encoded ) {
+	public static function decrypt( $encoded, $key = null ) {
 		if ( '' === $encoded || false === strpos( $encoded, ':' ) ) {
 			return '';
 		}
@@ -499,16 +580,16 @@ class ADC_Security_2fa {
 		}
 
 		if ( 'sodium2' === $mode ) {
-			return self::decrypt_sodium( $raw, self::get_encryption_key() );
+			return self::decrypt_sodium( $raw, $key ?? self::get_encryption_key() );
 		}
 		if ( 'openssl2' === $mode ) {
-			return self::decrypt_openssl_v2( $raw, self::get_encryption_key() );
+			return self::decrypt_openssl_v2( $raw, $key ?? self::get_encryption_key() );
 		}
 		if ( 'sodium' === $mode ) {
-			return self::decrypt_sodium( $raw, self::get_legacy_encryption_key() );
+			return self::decrypt_sodium( $raw, $key ?? self::get_legacy_encryption_key() );
 		}
 		if ( 'openssl' === $mode ) {
-			return self::decrypt_openssl_legacy( $raw, self::get_legacy_encryption_key() );
+			return self::decrypt_openssl_legacy( $raw, $key ?? self::get_legacy_encryption_key() );
 		}
 
 		return '';
@@ -590,28 +671,29 @@ class ADC_Security_2fa {
 	public function render_profile_section( $user ) {
 		$is_own_profile = get_current_user_id() === $user->ID;
 		?>
-		<h2><?php esc_html_e( 'Two-Factor Authentication', 'adc-security' ); ?></h2>
+		<h2 id="adc-2fa"><?php esc_html_e( 'Two-Factor Authentication', 'adc-security' ); ?></h2>
+		<?php if ( $is_own_profile && isset( $_GET['adc_2fa_required'] ) && '1' === $_GET['adc_2fa_required'] ) : // phpcs:ignore WordPress.Security.NonceVerification.Recommended ?>
+			<div class="notice notice-warning inline"><p><?php esc_html_e( 'Your account requires two-factor authentication. Set it up below to continue.', 'adc-security' ); ?></p></div>
+		<?php endif; ?>
 		<table class="form-table" role="presentation">
 			<tr>
 				<th><?php esc_html_e( 'Status', 'adc-security' ); ?></th>
 				<td>
 					<?php if ( $is_own_profile ) : ?>
-						<?php $this->render_enrollment_panel( $user->ID ); ?>
+						<?php $this->render_enrollment_panel( $user->ID, true ); ?>
 					<?php else : ?>
 						<?php if ( $this->is_enabled( $user->ID ) ) : ?>
 							<p><span class="dashicons dashicons-yes-alt"></span> <?php esc_html_e( 'Enabled', 'adc-security' ); ?></p>
 							<?php if ( current_user_can( 'manage_options' ) ) : ?>
-								<?php $this->render_reauth_notice(); ?>
-								<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
-									<input type="hidden" name="action" value="adc_security_2fa_disable">
-									<input type="hidden" name="target_user_id" value="<?php echo (int) $user->ID; ?>">
-									<?php wp_nonce_field( 'adc_security_2fa_disable_' . $user->ID ); ?>
-									<p>
-										<label for="adc_2fa_admin_password_<?php echo (int) $user->ID; ?>"><?php esc_html_e( 'Your administrator password (to confirm)', 'adc-security' ); ?></label><br>
-										<input type="password" name="adc_2fa_admin_password" id="adc_2fa_admin_password_<?php echo (int) $user->ID; ?>" autocomplete="current-password" class="regular-text" required>
-									</p>
-									<button type="submit" class="button button-secondary" onclick="return confirm('<?php echo esc_js( __( 'Disable two-factor authentication for this user?', 'adc-security' ) ); ?>');"><?php esc_html_e( 'Disable 2FA for this user', 'adc-security' ); ?></button>
-								</form>
+								<?php
+								$this->render_reauth_notice();
+								$form_id = $this->enrollment_form( 'disable', $user->ID, true );
+								?>
+								<p>
+									<label for="adc_2fa_admin_password_<?php echo (int) $user->ID; ?>"><?php esc_html_e( 'Your administrator password (to confirm)', 'adc-security' ); ?></label><br>
+									<input form="<?php echo esc_attr( $form_id ); ?>" type="password" name="adc_2fa_admin_password" id="adc_2fa_admin_password_<?php echo (int) $user->ID; ?>" autocomplete="current-password" class="regular-text" required>
+								</p>
+								<button form="<?php echo esc_attr( $form_id ); ?>" type="submit" class="button button-secondary" onclick="return confirm('<?php echo esc_js( __( 'Disable two-factor authentication for this user?', 'adc-security' ) ); ?>');"><?php esc_html_e( 'Disable 2FA for this user', 'adc-security' ); ?></button>
 							<?php endif; ?>
 						<?php else : ?>
 							<p><span class="dashicons dashicons-warning"></span> <?php esc_html_e( 'Not enabled.', 'adc-security' ); ?></p>
@@ -628,9 +710,10 @@ class ADC_Security_2fa {
 	 * disable/regenerate controls. Used both on the user's own profile screen
 	 * and on the plugin's "Two-Factor Auth" tab.
 	 *
-	 * @param int $user_id User ID (always the currently logged-in user).
+	 * @param int  $user_id User ID (always the currently logged-in user).
+	 * @param bool $profile Whether the controls are inside the core profile form.
 	 */
-	public function render_enrollment_panel( $user_id ) {
+	public function render_enrollment_panel( $user_id, $profile = false ) {
 		if ( get_current_user_id() !== (int) $user_id ) {
 			return;
 		}
@@ -644,7 +727,7 @@ class ADC_Security_2fa {
 				<p>
 					<?php esc_html_e( 'Each code can be used once to sign in if you lose access to your authenticator app.', 'adc-security' ); ?>
 				</p>
-				<code style="display:block; white-space:pre-wrap; padding:10px; background:#f6f7f7; border:1px solid #ddd;"><?php echo esc_html( implode( "\n", $new_codes ) ); ?></code>
+				<pre><code><?php echo esc_html( implode( "\n", $new_codes ) ); ?></code></pre>
 			</div>
 			<?php
 		}
@@ -658,24 +741,18 @@ class ADC_Security_2fa {
 		if ( $this->is_enabled( $user_id ) ) {
 			?>
 			<p><span class="dashicons dashicons-yes-alt"></span> <?php esc_html_e( 'Two-factor authentication is enabled on your account.', 'adc-security' ); ?></p>
-			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline-block; margin-right:8px; vertical-align:top;">
-				<input type="hidden" name="action" value="adc_security_2fa_regenerate_codes">
-				<?php wp_nonce_field( 'adc_security_2fa_regenerate_codes' ); ?>
-				<p>
-					<label for="adc_2fa_regen_code"><?php esc_html_e( 'Current authenticator or recovery code', 'adc-security' ); ?></label><br>
-					<input type="text" name="adc_2fa_reauth_code" id="adc_2fa_regen_code" class="regular-text" inputmode="text" autocomplete="one-time-code" size="20" required>
-				</p>
-				<button type="submit" class="button button-secondary" onclick="return confirm('<?php echo esc_js( __( 'Generate new recovery codes? The old ones will stop working.', 'adc-security' ) ); ?>');"><?php esc_html_e( 'Regenerate Recovery Codes', 'adc-security' ); ?></button>
-			</form>
-			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline-block; vertical-align:top;">
-				<input type="hidden" name="action" value="adc_security_2fa_disable">
-				<?php wp_nonce_field( 'adc_security_2fa_disable_' . $user_id ); ?>
-				<p>
-					<label for="adc_2fa_disable_code"><?php esc_html_e( 'Current authenticator or recovery code', 'adc-security' ); ?></label><br>
-					<input type="text" name="adc_2fa_reauth_code" id="adc_2fa_disable_code" class="regular-text" inputmode="text" autocomplete="one-time-code" size="20" required>
-				</p>
-				<button type="submit" class="button button-link-delete" onclick="return confirm('<?php echo esc_js( __( 'Disable two-factor authentication on your account?', 'adc-security' ) ); ?>');"><?php esc_html_e( 'Disable 2FA', 'adc-security' ); ?></button>
-			</form>
+			<?php $regen_form = $this->enrollment_form( 'regenerate_codes', $user_id, $profile ); ?>
+			<p>
+				<label for="adc_2fa_regen_code"><?php esc_html_e( 'Current authenticator or recovery code', 'adc-security' ); ?></label><br>
+				<input form="<?php echo esc_attr( $regen_form ); ?>" type="text" name="adc_2fa_reauth_code" id="adc_2fa_regen_code" class="regular-text" inputmode="text" autocomplete="one-time-code" size="20" required>
+			</p>
+			<button form="<?php echo esc_attr( $regen_form ); ?>" type="submit" class="button button-secondary" onclick="return confirm('<?php echo esc_js( __( 'Generate new recovery codes? The old ones will stop working.', 'adc-security' ) ); ?>');"><?php esc_html_e( 'Regenerate Recovery Codes', 'adc-security' ); ?></button>
+			<?php $disable_form = $this->enrollment_form( 'disable', $user_id, $profile ); ?>
+			<p>
+				<label for="adc_2fa_disable_code"><?php esc_html_e( 'Current authenticator or recovery code', 'adc-security' ); ?></label><br>
+				<input form="<?php echo esc_attr( $disable_form ); ?>" type="text" name="adc_2fa_reauth_code" id="adc_2fa_disable_code" class="regular-text" inputmode="text" autocomplete="one-time-code" size="20" required>
+			</p>
+			<button form="<?php echo esc_attr( $disable_form ); ?>" type="submit" class="button button-link-delete" onclick="return confirm('<?php echo esc_js( __( 'Disable two-factor authentication on your account?', 'adc-security' ) ); ?>');"><?php esc_html_e( 'Disable 2FA', 'adc-security' ); ?></button>
 			<?php
 			return;
 		}
@@ -685,18 +762,15 @@ class ADC_Security_2fa {
 		if ( '' === $pending_secret ) {
 			?>
 			<p><?php esc_html_e( 'Two-factor authentication is not enabled on your account.', 'adc-security' ); ?></p>
-			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
-				<input type="hidden" name="action" value="adc_security_2fa_generate">
-				<?php wp_nonce_field( 'adc_security_2fa_generate' ); ?>
-				<button type="submit" class="button button-primary"><?php esc_html_e( 'Enable Two-Factor Authentication', 'adc-security' ); ?></button>
-			</form>
+			<?php $form_id = $this->enrollment_form( 'generate', $user_id, $profile ); ?>
+			<button form="<?php echo esc_attr( $form_id ); ?>" type="submit" class="button button-primary"><?php esc_html_e( 'Enable Two-Factor Authentication', 'adc-security' ); ?></button>
 			<?php
 			return;
 		}
 
 		$user       = get_userdata( $user_id );
 		$account    = $user ? $user->user_email : '';
-		$issuer     = get_bloginfo( 'name' );
+		$issuer     = wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES );
 		$otpauthUri = ADC_Security_Totp::provisioning_uri( $pending_secret, $account, $issuer );
 		?>
 		<p><?php esc_html_e( 'Scan this QR code with an authenticator app (Google Authenticator, Aegis, 1Password, etc.), or enter the key manually, then confirm with the 6-digit code the app shows.', 'adc-security' ); ?></p>
@@ -717,14 +791,43 @@ class ADC_Security_2fa {
 			<code><?php echo esc_html( chunk_split( $pending_secret, 4, ' ' ) ); ?></code>
 		</p>
 		<p>
-			<a href="<?php echo esc_url( $otpauthUri ); ?>"><?php esc_html_e( 'Open in authenticator app', 'adc-security' ); ?></a>
+			<a href="<?php echo esc_url( $otpauthUri, array( 'otpauth' ) ); ?>"><?php esc_html_e( 'Open in authenticator app', 'adc-security' ); ?></a>
 		</p>
-		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
-			<input type="hidden" name="action" value="adc_security_2fa_confirm">
-			<?php wp_nonce_field( 'adc_security_2fa_confirm' ); ?>
-			<label for="adc_2fa_confirm_code"><?php esc_html_e( 'Confirmation code', 'adc-security' ); ?></label>
-			<input type="text" name="adc_2fa_confirm_code" id="adc_2fa_confirm_code" inputmode="numeric" autocomplete="one-time-code" size="10">
-			<button type="submit" class="button button-primary"><?php esc_html_e( 'Confirm & Enable', 'adc-security' ); ?></button>
+		<?php $form_id = $this->enrollment_form( 'confirm', $user_id, $profile ); ?>
+		<label for="adc_2fa_confirm_code"><?php esc_html_e( 'Confirmation code', 'adc-security' ); ?></label>
+		<input form="<?php echo esc_attr( $form_id ); ?>" type="text" name="adc_2fa_confirm_code" id="adc_2fa_confirm_code" inputmode="numeric" autocomplete="one-time-code" size="10">
+		<button form="<?php echo esc_attr( $form_id ); ?>" type="submit" class="button button-primary"><?php esc_html_e( 'Confirm & Enable', 'adc-security' ); ?></button>
+		<?php
+	}
+
+	private function enrollment_form( $operation, $user_id, $profile ) {
+		$action  = 'adc_security_2fa_' . $operation;
+		$form_id = $action . '_' . (int) $user_id;
+		$nonce   = 'disable' === $operation ? $form_id : $action;
+		if ( $profile ) {
+			$this->profile_forms[ $form_id ] = array( $action, $nonce, $user_id );
+		} else {
+			$this->render_enrollment_form( $form_id, $action, $nonce, $user_id, false );
+		}
+		return $form_id;
+	}
+
+	public function render_profile_forms() {
+		foreach ( $this->profile_forms as $form_id => list( $action, $nonce, $user_id ) ) {
+			$this->render_enrollment_form( $form_id, $action, $nonce, $user_id, true );
+		}
+		$this->profile_forms = array();
+	}
+
+	private function render_enrollment_form( $form_id, $action, $nonce, $user_id, $profile ) {
+		?>
+		<form id="<?php echo esc_attr( $form_id ); ?>" method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+			<input type="hidden" name="action" value="<?php echo esc_attr( $action ); ?>">
+			<input type="hidden" name="target_user_id" value="<?php echo (int) $user_id; ?>">
+			<?php if ( $profile ) : ?>
+				<input type="hidden" name="adc_2fa_from_profile" value="1">
+			<?php endif; ?>
+			<?php wp_nonce_field( $nonce, $form_id . '_nonce' ); ?>
 		</form>
 		<?php
 	}
@@ -755,7 +858,7 @@ class ADC_Security_2fa {
 		if ( ! is_user_logged_in() ) {
 			wp_die( esc_html__( 'You must be logged in.', 'adc-security' ), 403 );
 		}
-		check_admin_referer( 'adc_security_2fa_generate' );
+		check_admin_referer( 'adc_security_2fa_generate', 'adc_security_2fa_generate_' . get_current_user_id() . '_nonce' );
 
 		$user_id = get_current_user_id();
 		$secret  = ADC_Security_Totp::generate_secret();
@@ -768,7 +871,7 @@ class ADC_Security_2fa {
 		if ( ! is_user_logged_in() ) {
 			wp_die( esc_html__( 'You must be logged in.', 'adc-security' ), 403 );
 		}
-		check_admin_referer( 'adc_security_2fa_confirm' );
+		check_admin_referer( 'adc_security_2fa_confirm', 'adc_security_2fa_confirm_' . get_current_user_id() . '_nonce' );
 
 		$user_id = get_current_user_id();
 		$secret  = $this->get_pending_secret( $user_id );
@@ -805,7 +908,7 @@ class ADC_Security_2fa {
 			wp_die( esc_html__( 'You are not allowed to do that.', 'adc-security' ), 403 );
 		}
 
-		check_admin_referer( 'adc_security_2fa_disable_' . $target_user_id );
+		check_admin_referer( 'adc_security_2fa_disable_' . $target_user_id, 'adc_security_2fa_disable_' . $target_user_id . '_nonce' );
 
 		$reauth_error = $this->check_reauth( $current_id, $target_user_id );
 		if ( '' !== $reauth_error ) {
@@ -852,7 +955,7 @@ class ADC_Security_2fa {
 		if ( ! is_user_logged_in() ) {
 			wp_die( esc_html__( 'You must be logged in.', 'adc-security' ), 403 );
 		}
-		check_admin_referer( 'adc_security_2fa_regenerate_codes' );
+		check_admin_referer( 'adc_security_2fa_regenerate_codes', 'adc_security_2fa_regenerate_codes_' . get_current_user_id() . '_nonce' );
 
 		$user_id = get_current_user_id();
 		if ( ! $this->is_enabled( $user_id ) ) {
@@ -942,20 +1045,30 @@ class ADC_Security_2fa {
 	 * @param array $extra_args Extra query args to append.
 	 */
 	private function redirect_back( array $extra_args = array() ) {
-		$referer = wp_get_referer();
-		$target  = $referer ? $referer : admin_url( 'profile.php' );
+		$anchor = '';
+		if ( ! empty( $_POST['adc_2fa_from_profile'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing -- handlers verify the nonce.
+			$target_user_id = isset( $_POST['target_user_id'] ) ? (int) $_POST['target_user_id'] : get_current_user_id(); // phpcs:ignore WordPress.Security.NonceVerification.Missing
+			$target         = get_edit_user_link( $target_user_id ) ?: admin_url( 'profile.php' );
+			$anchor         = '#adc-2fa';
+		} else {
+			$target = wp_get_referer() ?: admin_url( 'profile.php' );
+		}
 
 		if ( $extra_args ) {
 			$target = add_query_arg( $extra_args, $target );
 		}
 
-		wp_safe_redirect( $target );
+		wp_safe_redirect( $target . $anchor );
 		exit;
 	}
 
 	// -------------------------------------------------------------------------
 	// Login flow
 	// -------------------------------------------------------------------------
+
+	public function record_application_password_authentication( $user ) {
+		$this->application_password_user_id = (int) $user->ID;
+	}
 
 	/**
 	 * @param WP_User|WP_Error|null $user     Result so far from earlier authenticate callbacks.
@@ -964,20 +1077,25 @@ class ADC_Security_2fa {
 	 * @return WP_User|WP_Error|null
 	 */
 	public function maybe_challenge_2fa( $user, $username, $password ) {
-		if ( ! ( $user instanceof WP_User ) ) {
+		if ( ! ( $user instanceof WP_User ) || ( '' === $username && '' === $password ) || ! $this->is_enabled( $user->ID ) ) {
 			return $user;
 		}
 
-		if ( ! $this->is_enabled( $user->ID ) ) {
-			return $user;
+		if ( ( defined( 'XMLRPC_REQUEST' ) && XMLRPC_REQUEST ) || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) ) {
+			if ( $this->application_password_user_id === (int) $user->ID ) {
+				return $user;
+			}
+			return new WP_Error( 'adc_2fa_application_password_required', __( 'Two-factor authentication is enabled. Use an application password for API requests.', 'adc-security' ) );
 		}
 
-		$token = wp_generate_password( 32, false, false );
+		$token   = wp_generate_password( 32, false, false );
+		$interim = isset( $_REQUEST['interim-login'] ) && '1' === $_REQUEST['interim-login']; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
 		set_transient(
 			'adc_2fa_pending_' . $token,
 			array(
 				'user_id'  => $user->ID,
 				'remember' => ! empty( $_POST['rememberme'] ), // phpcs:ignore WordPress.Security.NonceVerification.Missing -- first-factor password auth already validated by WordPress core at this point.
+				'interim'  => $interim,
 				'fails'    => 0,
 				'created'  => time(),
 			),
@@ -988,18 +1106,30 @@ class ADC_Security_2fa {
 		// The token travels in an HttpOnly cookie, not the URL. Only the
 		// (non-secret) redirect target is placed in the query string, and
 		// add_query_arg() performs the single encoding pass.
-		$redirect_to = isset( $_REQUEST['redirect_to'] ) ? wp_validate_redirect( wp_unslash( $_REQUEST['redirect_to'] ), admin_url() ) : admin_url(); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-
-		wp_safe_redirect(
-			add_query_arg(
-				array(
-					'action'      => self::LOGIN_ACTION,
-					'redirect_to' => $redirect_to,
-				),
-				wp_login_url()
-			)
+		$args = array(
+			'action'      => self::LOGIN_ACTION,
+			'redirect_to' => rawurlencode( $this->login_redirect( $user ) ),
 		);
+		if ( $interim ) {
+			$args['interim-login'] = '1';
+		}
+		wp_safe_redirect( add_query_arg( $args, wp_login_url() ) );
 		exit;
+	}
+
+	private function login_redirect( $user ) {
+		$can_access_admin = user_can( $user, 'edit_posts' ) || user_can( $user, 'manage_options' ) || user_can( $user, 'manage_woocommerce' ) || user_can( $user, 'view_admin_dashboard' );
+		$requested        = $_REQUEST['redirect_to'] ?? ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		$redirect         = is_string( $requested ) ? wp_validate_redirect( wp_unslash( $requested ), '' ) : '';
+		if ( '' !== $redirect ) {
+			return $redirect;
+		}
+		$default = $can_access_admin ? admin_url() : home_url( '/' );
+		if ( ! $can_access_admin && function_exists( 'wc_get_page_permalink' ) ) {
+			$default = wp_validate_redirect( wc_get_page_permalink( 'myaccount' ), $default );
+		}
+		$posted = $can_access_admin ? '' : ( $_POST['redirect'] ?? '' ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
+		return is_string( $posted ) ? wp_validate_redirect( wp_unslash( $posted ), $default ) : $default;
 	}
 
 	/**
@@ -1008,16 +1138,19 @@ class ADC_Security_2fa {
 	 * default handling for this custom action.
 	 */
 	public function handle_2fa_challenge() {
-		$token   = $this->get_pending_token();
-		$pending = $token ? get_transient( 'adc_2fa_pending_' . $token ) : false;
+		global $interim_login;
+		$token         = $this->get_pending_token();
+		$pending       = $token ? get_transient( 'adc_2fa_pending_' . $token ) : false;
+		$interim_login = ! empty( $pending['interim'] );
+		$user          = empty( $pending['user_id'] ) ? false : get_user_by( 'id', (int) $pending['user_id'] );
 
-		if ( ! $pending || empty( $pending['user_id'] ) ) {
-			$this->clear_pending_cookie();
-			wp_safe_redirect( wp_login_url() );
+		if ( ! $user || is_wp_error( wp_authenticate_spam_check( $user ) ) ) {
+			$this->invalidate_pending( $token );
+			wp_safe_redirect( $interim_login ? add_query_arg( 'interim-login', '1', wp_login_url() ) : wp_login_url() );
 			exit;
 		}
 
-		$user_id = (int) $pending['user_id'];
+		$user_id = $user->ID;
 		$error   = '';
 
 		if ( 'POST' === $_SERVER['REQUEST_METHOD'] ) {
@@ -1046,7 +1179,6 @@ class ADC_Security_2fa {
 					$this->clear_pending_cookie();
 					delete_transient( $fail_key );
 
-					$user = get_user_by( 'id', $user_id );
 					wp_set_current_user( $user_id );
 					wp_set_auth_cookie( $user_id, ! empty( $pending['remember'] ) );
 					do_action( 'wp_login', $user->user_login, $user );
@@ -1063,8 +1195,14 @@ class ADC_Security_2fa {
 						);
 					}
 
-					$redirect_to = isset( $_REQUEST['redirect_to'] ) ? wp_validate_redirect( wp_unslash( $_REQUEST['redirect_to'] ), admin_url() ) : admin_url(); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-					wp_safe_redirect( $redirect_to );
+					if ( $interim_login ) {
+						$interim_login = 'success';
+						login_header( '', '<p class="message">' . esc_html__( 'You have logged in successfully.', 'adc-security' ) . '</p>' );
+						login_footer();
+						exit;
+					}
+
+					wp_safe_redirect( $this->login_redirect( $user ) );
 					exit;
 				}
 
@@ -1158,8 +1296,13 @@ class ADC_Security_2fa {
 	private function render_2fa_challenge_form( $error ) {
 		login_header( __( 'Two-Factor Authentication', 'adc-security' ), '', $error ? new WP_Error( 'adc_2fa_invalid', $error ) : null );
 
-		$redirect_to = isset( $_REQUEST['redirect_to'] ) ? wp_unslash( $_REQUEST['redirect_to'] ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-		$action_url  = add_query_arg( array( 'action' => self::LOGIN_ACTION ), wp_login_url() );
+		global $interim_login;
+		$redirect_to = isset( $_REQUEST['redirect_to'] ) && is_string( $_REQUEST['redirect_to'] ) ? wp_unslash( $_REQUEST['redirect_to'] ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		$args        = array( 'action' => self::LOGIN_ACTION );
+		if ( $interim_login ) {
+			$args['interim-login'] = '1';
+		}
+		$action_url = add_query_arg( $args, wp_login_url() );
 		?>
 		<form name="adc2faform" id="adc2faform" action="<?php echo esc_url( $action_url ); ?>" method="post">
 			<p>
@@ -1178,9 +1321,6 @@ class ADC_Security_2fa {
 				<input type="submit" name="wp-submit" class="button button-primary button-large" value="<?php esc_attr_e( 'Verify', 'adc-security' ); ?>">
 			</p>
 		</form>
-		<p id="backtoblog">
-			<a href="<?php echo esc_url( home_url( '/' ) ); ?>"><?php echo esc_html( sprintf( '&larr; %s', get_bloginfo( 'name', 'display' ) ) ); ?></a>
-		</p>
 		<?php
 		login_footer();
 	}
@@ -1218,24 +1358,46 @@ class ADC_Security_2fa {
 		}
 
 		global $pagenow;
-		if ( in_array( $pagenow, array( 'admin-ajax.php', 'admin-post.php' ), true ) ) {
+		if ( in_array( $pagenow, array( 'admin-ajax.php', 'admin-post.php', 'profile.php' ), true ) ) {
 			return;
 		}
 		if ( 'admin.php' === $pagenow && isset( $_GET['page'] ) && 'adc-security' === $_GET['page'] ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
 			return;
 		}
 
-		wp_safe_redirect(
-			add_query_arg(
+		if ( current_user_can( 'manage_options' ) ) {
+			$target = add_query_arg(
 				array(
 					'page'             => 'adc-security',
 					'tab'              => '2fa',
 					'adc_2fa_required' => '1',
 				),
 				admin_url( 'admin.php' )
-			)
-		);
+			);
+		} else {
+			$target = add_query_arg( 'adc_2fa_required', '1', admin_url( 'profile.php' ) ) . '#adc-2fa';
+		}
+		wp_safe_redirect( $target );
 		exit;
+	}
+
+	/** Allow WooCommerce customers to reach their own required enrollment and recovery codes. */
+	public function allow_required_2fa_profile( $prevent_access ) {
+		global $pagenow;
+		if ( ! $prevent_access || 'profile.php' !== $pagenow ) {
+			return $prevent_access;
+		}
+
+		$user = wp_get_current_user();
+		if ( ! $user->exists() ) {
+			return $prevent_access;
+		}
+		if ( $this->is_enabled( $user->ID ) ) {
+			return ! get_transient( 'adc_2fa_new_codes_' . $user->ID );
+		}
+
+		$options = get_option( ADC_Security_Settings::OPTION_NAME, array() );
+		return ! array_intersect( (array) ( $options['2fa_required_roles'] ?? array() ), (array) $user->roles );
 	}
 
 	/**
@@ -1271,10 +1433,20 @@ class ADC_Security_2fa {
 	 * @param stdClass $user   Raw user object being saved (has ->user_pass when a new password was submitted).
 	 */
 	public function validate_password_policy_profile( $errors, $update, $user ) {
-		if ( empty( $user->user_pass ) ) {
-			return;
+		$this->validate_account_password_policy( $errors, $user );
+	}
+
+	public function validate_account_password_policy( $errors, $user ) {
+		if ( isset( $user->user_pass ) && is_string( $user->user_pass ) && '' !== $user->user_pass ) {
+			$this->check_password_policy( wp_unslash( $user->user_pass ), $errors );
 		}
-		$this->check_password_policy( $user->user_pass, $errors );
+	}
+
+	public function validate_registration_password_policy( $errors, $username, $password ) {
+		if ( is_string( $password ) && '' !== $password ) {
+			$this->check_password_policy( wp_unslash( $password ), $errors );
+		}
+		return $errors;
 	}
 
 	/**
@@ -1282,10 +1454,12 @@ class ADC_Security_2fa {
 	 * @param WP_User  $user   User whose password is being reset.
 	 */
 	public function validate_password_policy_reset( $errors, $user ) {
-		if ( ! isset( $_POST['pass1'] ) || '' === $_POST['pass1'] ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing -- core's own reset-password nonce already gates this handler.
-			return;
+		// WooCommerce runs its reset handler on wp_loaded; WordPress does it later in wp-login.php.
+		$field    = doing_action( 'wp_loaded' ) && isset( $_POST['wc_reset_password'] ) ? 'password_1' : 'pass1'; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- callers verify the reset request.
+		$password = $_POST[ $field ] ?? $_POST['password_1'] ?? ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing
+		if ( is_string( $password ) && '' !== $password ) {
+			$this->check_password_policy( wp_unslash( $password ), $errors );
 		}
-		$this->check_password_policy( wp_unslash( $_POST['pass1'] ), $errors ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
 	}
 
 	/**
@@ -1296,7 +1470,8 @@ class ADC_Security_2fa {
 		$options = get_option( ADC_Security_Settings::OPTION_NAME, array() );
 
 		$min_length = isset( $options['password_min_length'] ) ? (int) $options['password_min_length'] : 0;
-		if ( $min_length > 0 && strlen( $password ) < $min_length ) {
+		$length     = function_exists( 'mb_strlen' ) ? mb_strlen( $password, 'UTF-8' ) : strlen( $password );
+		if ( $min_length > 0 && $length < $min_length && ! $errors->get_error_messages( 'adc_security_password_too_short' ) ) {
 			$errors->add(
 				'adc_security_password_too_short',
 				sprintf(
@@ -1307,14 +1482,14 @@ class ADC_Security_2fa {
 			);
 		}
 
-		if ( ! empty( $options['password_block_common'] ) && self::is_common_password( $password ) ) {
+		if ( ! empty( $options['password_block_common'] ) && ! $errors->get_error_messages( 'adc_security_password_too_common' ) && self::is_common_password( $password ) ) {
 			$errors->add(
 				'adc_security_password_too_common',
 				__( '<strong>Error</strong>: That password is on a list of commonly leaked passwords and cannot be used.', 'adc-security' )
 			);
 		}
 
-		if ( ! empty( $options['password_check_hibp'] ) && self::is_pwned_password( $password ) ) {
+		if ( ! empty( $options['password_check_hibp'] ) && ! $errors->get_error_messages( 'adc_security_password_pwned' ) && self::is_pwned_password( $password ) ) {
 			$errors->add(
 				'adc_security_password_pwned',
 				__( '<strong>Error</strong>: That password has appeared in a known data breach. Please choose a different one.', 'adc-security' )

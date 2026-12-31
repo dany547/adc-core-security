@@ -61,14 +61,14 @@ class ADC_Security_Dashboard {
 
 		if ( class_exists( 'ADC_Security_Integrity' ) ) {
 			$integrity_result = ADC_Security_Integrity::get_last_result();
-			if ( ! empty( $integrity_result['completed_at'] ) ) {
-				$score_extra['integrity_issues'] = count( $integrity_result['core_findings'] ) + count( $integrity_result['plugin_theme_findings'] ) + count( $integrity_result['upload_findings'] );
+			if ( is_array( $integrity_result ) && ! empty( $integrity_result['completed_at'] ) ) {
+				$score_extra['integrity_issues'] = $this->integrity_issue_count( $integrity_result );
 			}
 		}
 		if ( class_exists( 'ADC_Security_Vulnerabilities' ) ) {
 			$vuln_result = ADC_Security_Vulnerabilities::get_last_result();
-			if ( ! empty( $vuln_result['scanned_at'] ) ) {
-				$score_extra['vulnerability_issues'] = count( $vuln_result['findings'] );
+			if ( is_array( $vuln_result ) && ! empty( $vuln_result['scanned_at'] ) ) {
+				$score_extra['vulnerability_issues'] = isset( $vuln_result['findings'] ) && is_array( $vuln_result['findings'] ) ? count( $vuln_result['findings'] ) : 0;
 			}
 		}
 
@@ -109,8 +109,8 @@ class ADC_Security_Dashboard {
 			'disable_pingbacks'        => array( __( 'Turn off pingbacks', 'adc-security' ), 'disable_pingbacks', 'disable_pingbacks' ),
 			'admin_session_expiration' => array( __( 'Limit how long admins stay logged in', 'adc-security' ), 'admin_session_expiration_enabled', 'admin_session_expiration_enabled' ),
 			'admins_2fa'               => array( __( 'Turn on 2FA for every administrator', 'adc-security' ), '', '2fa_setup' ),
-			'integrity_clean'          => array( __( 'Review the file integrity findings', 'adc-security' ), '', 'file_integrity' ),
-			'no_abandoned_plugins'     => array( __( 'Update or replace flagged plugins', 'adc-security' ), '', 'component_health' ),
+			'integrity_clean'          => array( __( 'Review the file integrity findings', 'adc-security' ), 'adc-sec-system', 'file_integrity' ),
+			'no_abandoned_plugins'     => array( __( 'Update or replace flagged plugins', 'adc-security' ), 'adc-sec-system', 'component_health' ),
 			'php_patched'              => array( __( 'Ask your host to update PHP', 'adc-security' ), '', 'php_status' ),
 			'woo_checkout_protection'  => array( __( 'Turn on checkout abuse protection', 'adc-security' ), 'woo_checkout_protection', 'woo_monitor_mode' ),
 		);
@@ -123,16 +123,18 @@ class ADC_Security_Dashboard {
 	 * @return string
 	 */
 	private function score_headline( $score ) {
-		if ( $score >= 90 ) {
-			return __( 'Your site is well protected.', 'adc-security' );
+		switch ( ADC_Security_Score::grade_for_score( (int) $score ) ) {
+			case 'A':
+				return __( 'Your site is well protected.', 'adc-security' );
+			case 'B':
+				return __( 'Good protection, with a few gaps left.', 'adc-security' );
+			case 'C':
+				return __( 'Basic protection. The steps below close the biggest gaps.', 'adc-security' );
+			case 'D':
+				return __( 'Weak protection. Work through the steps below, highest impact first.', 'adc-security' );
+			default:
+				return __( 'Most protections are still off. Start with the first step; each one takes about a minute.', 'adc-security' );
 		}
-		if ( $score >= 70 ) {
-			return __( 'Good protection, with a few gaps left.', 'adc-security' );
-		}
-		if ( $score >= 40 ) {
-			return __( 'Basic protection. The steps below close the biggest gaps.', 'adc-security' );
-		}
-		return __( 'Most protections are still off. Start with the first step; each one takes about a minute.', 'adc-security' );
 	}
 
 	/**
@@ -159,7 +161,11 @@ class ADC_Security_Dashboard {
 			}
 		);
 
-		$total   = count( $score['checks'] );
+		$total        = count( $score['checks'] );
+		$total_weight = 0;
+		foreach ( $score['checks'] as $check ) {
+			$total_weight += (int) $check['weight'];
+		}
 		$grade   = strtolower( $score['grade'] );
 		$visible = 5;
 		?>
@@ -195,7 +201,7 @@ class ADC_Security_Dashboard {
 					<h3 class="adc-steps-title"><?php esc_html_e( 'Next steps', 'adc-security' ); ?></h3>
 					<ol class="adc-steps">
 						<?php foreach ( array_slice( $open, 0, $visible ) as $check ) : ?>
-							<?php $this->render_step( $check, $steps ); ?>
+							<?php $this->render_step( $check, $steps, $total_weight ); ?>
 						<?php endforeach; ?>
 					</ol>
 					<?php if ( count( $open ) > $visible ) : ?>
@@ -209,7 +215,7 @@ class ADC_Security_Dashboard {
 							</summary>
 							<ol class="adc-steps" start="<?php echo (int) $visible + 1; ?>">
 								<?php foreach ( array_slice( $open, $visible ) as $check ) : ?>
-									<?php $this->render_step( $check, $steps ); ?>
+									<?php $this->render_step( $check, $steps, $total_weight ); ?>
 								<?php endforeach; ?>
 							</ol>
 						</details>
@@ -242,12 +248,14 @@ class ADC_Security_Dashboard {
 	/**
 	 * One open check as a step: action, impact, Explain and Fix.
 	 *
-	 * @param array $check Check from ADC_Security_Score::calculate().
-	 * @param array $steps Result of check_steps().
+	 * @param array $check        Check from ADC_Security_Score::calculate().
+	 * @param array $steps        Result of check_steps().
+	 * @param int   $total_weight Sum of all check weights.
 	 */
-	private function render_step( array $check, array $steps ) {
+	private function render_step( array $check, array $steps, $total_weight = 0 ) {
 		$step   = isset( $steps[ $check['id'] ] ) ? $steps[ $check['id'] ] : array( $check['label'], '', '' );
 		$weight = (int) $check['weight'];
+		$points = $total_weight > 0 ? (int) round( 100 * $weight / $total_weight ) : 0;
 		if ( $weight >= 10 ) {
 			$impact = __( 'High impact', 'adc-security' );
 			$level  = 'high';
@@ -272,8 +280,8 @@ class ADC_Security_Dashboard {
 				<span class="adc-step-label"><?php echo esc_html( $step[0] ); ?></span>
 				<span class="adc-step-meta">
 					<?php
-					/* translators: 1: impact level, 2: points */
-					printf( esc_html__( '%1$s, +%2$d points', 'adc-security' ), esc_html( $impact ), (int) $weight );
+					/* translators: 1: impact level, 2: share of 100 points */
+					printf( esc_html__( '%1$s, +%2$d points', 'adc-security' ), esc_html( $impact ), (int) $points );
 					?>
 				</span>
 			</span>
@@ -414,6 +422,26 @@ class ADC_Security_Dashboard {
 	}
 
 	/**
+	 * Count findings in an integrity scan result.
+	 *
+	 * @param array $result Integrity result.
+	 * @return int
+	 */
+	private function integrity_issue_count( $result ) {
+		if ( is_array( $result ) && class_exists( 'ADC_Security_Integrity' ) && method_exists( 'ADC_Security_Integrity', 'count_findings' ) ) {
+			return (int) ADC_Security_Integrity::count_findings( $result );
+		}
+		$count  = 0;
+		$result = is_array( $result ) ? $result : array();
+		foreach ( array( 'core_findings', 'plugin_theme_findings', 'upload_findings' ) as $key ) {
+			if ( isset( $result[ $key ] ) && is_array( $result[ $key ] ) ) {
+				$count += count( $result[ $key ] );
+			}
+		}
+		return $count;
+	}
+
+	/**
 	 * Count administrators who do not have 2FA enabled.
 	 *
 	 * @return int
@@ -489,7 +517,7 @@ class ADC_Security_Dashboard {
 		$logs = array_slice( ADC_Security_Logger::get_logs(), 0, 20 );
 		$php  = ADC_Security_Php_Status::assess( PHP_VERSION );
 		?>
-		<div class="postbox adc-dashboard-card">
+		<div class="postbox adc-dashboard-card" id="adc-sec-system">
 			<h2 class="hndle"><span><?php esc_html_e( 'System & Integrity', 'adc-security' ); ?></span></h2>
 			<div class="inside">
 				<ul class="adc-dashboard-list">
@@ -500,12 +528,19 @@ class ADC_Security_Dashboard {
 								<?php
 								echo esc_html(
 									ADC_Security_Php_Status::STATE_EOL === $php['state']
-										? sprintf( /* translators: %s: CVE ids */ __( 'End of life and affected by %s (remote code execution). Ask your host for PHP 8.2 or newer.', 'adc-security' ), ADC_Security_Php_Status::CVES )
+										? __( 'End of life: this PHP branch no longer gets security fixes. Ask your host for PHP 8.3 or newer.', 'adc-security' )
 										: sprintf( /* translators: 1: CVE ids, 2: fixed PHP version */ __( 'Affected by %1$s (remote code execution). Ask your host for PHP %2$s or newer. Hosts that backport fixes keep the old number, so confirm with them.', 'adc-security' ), ADC_Security_Php_Status::CVES, $php['fixed'] )
 								);
 								?>
 							</span>
 							<?php ADC_Security_Help::render_button( 'php_status' ); ?>
+						<?php elseif ( ADC_Security_Php_Status::STATE_OUTDATED === $php['state'] ) : ?>
+							<span class="description adc-dashboard-note">
+								<?php
+								/* translators: %s: PHP version */
+								echo esc_html( sprintf( __( 'A newer security release exists: %s. Hosts that backport fixes keep the old number, so confirm with them.', 'adc-security' ), $php['latest'] ) );
+								?>
+							</span>
 						<?php endif; ?>
 					</li>
 					<?php
@@ -539,12 +574,24 @@ class ADC_Security_Dashboard {
 					</li>
 					<?php if ( class_exists( 'ADC_Security_Integrity' ) ) : ?>
 						<?php $integrity = ADC_Security_Integrity::get_last_result(); ?>
+						<?php $integrity = is_array( $integrity ) ? $integrity : array(); ?>
+						<?php $issue_count = $this->integrity_issue_count( $integrity ); ?>
+						<?php $scan_state = method_exists( 'ADC_Security_Integrity', 'get_scan_state' ) ? ADC_Security_Integrity::get_scan_state() : array(); ?>
+						<?php $scan_running = is_array( $scan_state ) && isset( $scan_state['status'] ) && 'running' === $scan_state['status']; ?>
+						<?php $integrity_findings = array(); ?>
+						<?php foreach ( array( 'core_findings', 'plugin_theme_findings', 'upload_findings' ) as $findings_key ) : ?>
+							<?php if ( isset( $integrity[ $findings_key ] ) && is_array( $integrity[ $findings_key ] ) ) : ?>
+								<?php $integrity_findings = array_merge( $integrity_findings, $integrity[ $findings_key ] ); ?>
+							<?php endif; ?>
+						<?php endforeach; ?>
 						<li>
 							<?php esc_html_e( 'File integrity scan', 'adc-security' ); ?>:
-							<?php if ( empty( $integrity['completed_at'] ) ) : ?>
+							<?php if ( $scan_running ) : ?>
+								<strong><?php esc_html_e( 'Scan running', 'adc-security' ); ?></strong>
+							<?php elseif ( empty( $integrity['completed_at'] ) ) : ?>
 								<strong><?php esc_html_e( 'Not run yet', 'adc-security' ); ?></strong>
-							<?php else : ?>
-								<?php $issue_count = count( $integrity['core_findings'] ) + count( $integrity['plugin_theme_findings'] ) + count( $integrity['upload_findings'] ); ?>
+							<?php endif; ?>
+							<?php if ( ! empty( $integrity['completed_at'] ) ) : ?>
 								<strong class="<?php echo $issue_count > 0 ? 'adc-dashboard-warning' : ''; ?>">
 									<?php
 									echo 0 === $issue_count
@@ -556,36 +603,77 @@ class ADC_Security_Dashboard {
 								<span class="description">(<?php echo esc_html( human_time_diff( $integrity['completed_at'] ) ); ?> <?php esc_html_e( 'ago', 'adc-security' ); ?>)</span>
 							<?php endif; ?>
 							<?php ADC_Security_Help::render_button( 'file_integrity' ); ?>
+							<?php if ( ! empty( $integrity['completed_at'] ) && isset( $integrity['core_checked'] ) && false === $integrity['core_checked'] ) : ?>
+								<span class="adc-dashboard-warning adc-dashboard-note"><?php esc_html_e( 'The last scan could not check core files.', 'adc-security' ); ?></span>
+							<?php endif; ?>
+							<?php if ( ! isset( $integrity['themes_checked'] ) || false === $integrity['themes_checked'] ) : ?>
+								<span class="description adc-dashboard-note"><?php esc_html_e( 'Themes are not checked.', 'adc-security' ); ?></span>
+							<?php endif; ?>
+							<?php if ( ! empty( $integrity_findings ) ) : ?>
+								<details class="adc-integrity-findings">
+									<summary>
+										<?php
+										/* translators: %d: number of integrity findings */
+										printf( esc_html( _n( 'Show %d finding', 'Show %d findings', $issue_count, 'adc-security' ) ), (int) $issue_count );
+										?>
+									</summary>
+									<ul class="adc-dashboard-sublist">
+										<?php foreach ( array_slice( $integrity_findings, 0, 20 ) as $finding ) : ?>
+											<li>
+												<code><?php echo esc_html( isset( $finding['path'] ) ? $finding['path'] : '' ); ?></code>
+												&mdash; <?php echo esc_html( isset( $finding['reason'] ) ? $finding['reason'] : ( isset( $finding['pattern'] ) ? $finding['pattern'] : '' ) ); ?>
+											</li>
+										<?php endforeach; ?>
+										<?php if ( $issue_count > 20 ) : ?>
+											<li>
+												<?php
+												/* translators: %d: number of additional findings not shown */
+												printf( esc_html__( 'and %d more.', 'adc-security' ), (int) $issue_count - 20 );
+												?>
+											</li>
+										<?php endif; ?>
+									</ul>
+								</details>
+							<?php endif; ?>
 						</li>
 					<?php endif; ?>
 					<?php if ( class_exists( 'ADC_Security_Vulnerabilities' ) ) : ?>
 						<?php $vulns = ADC_Security_Vulnerabilities::get_last_result(); ?>
+						<?php $vulns = is_array( $vulns ) ? $vulns : array(); ?>
+						<?php $vuln_findings = isset( $vulns['findings'] ) && is_array( $vulns['findings'] ) ? $vulns['findings'] : array(); ?>
 						<li>
 							<?php esc_html_e( 'Component health scan', 'adc-security' ); ?>:
 							<?php if ( empty( $vulns['scanned_at'] ) ) : ?>
 								<strong><?php esc_html_e( 'Not run yet', 'adc-security' ); ?></strong>
 							<?php else : ?>
-								<strong class="<?php echo ! empty( $vulns['findings'] ) ? 'adc-dashboard-warning' : ''; ?>">
+								<strong class="<?php echo ! empty( $vuln_findings ) ? 'adc-dashboard-warning' : ''; ?>">
 									<?php
-									echo empty( $vulns['findings'] )
+									echo empty( $vuln_findings )
 										? esc_html__( 'No issues found', 'adc-security' )
 										/* translators: %d: number of flagged components */
-										: esc_html( sprintf( _n( '%d component flagged', '%d components flagged', count( $vulns['findings'] ), 'adc-security' ), count( $vulns['findings'] ) ) );
+										: esc_html( sprintf( _n( '%d component flagged', '%d components flagged', count( $vuln_findings ), 'adc-security' ), count( $vuln_findings ) ) );
 									?>
 								</strong>
-								<?php if ( ! empty( $vulns['findings'] ) ) : ?>
+								<?php if ( ! empty( $vuln_findings ) ) : ?>
 									<ul class="adc-dashboard-sublist">
-										<?php foreach ( array_slice( $vulns['findings'], 0, 10 ) as $finding ) : ?>
+										<?php foreach ( array_slice( $vuln_findings, 0, 10 ) as $finding ) : ?>
+											<?php
+											$issue  = isset( $finding['issue'] ) ? (string) $finding['issue'] : '';
+											$detail = isset( $finding['detail'] ) ? (string) $finding['detail'] : '';
+											if ( '' === $detail && 'closed' === $issue ) {
+												$detail = __( 'Closed on WordPress.org; no updates or security fixes are available.', 'adc-security' );
+											}
+											?>
 											<li>
 												<strong><?php echo esc_html( isset( $finding['component'] ) ? $finding['component'] : ( isset( $finding['plugin'] ) ? $finding['plugin'] : '' ) ); ?></strong>
-												<?php echo esc_html( isset( $finding['detail'] ) ? $finding['detail'] : '' ); ?>
+												<?php echo esc_html( $detail ); ?>
 											</li>
 										<?php endforeach; ?>
-										<?php if ( count( $vulns['findings'] ) > 10 ) : ?>
+										<?php if ( count( $vuln_findings ) > 10 ) : ?>
 											<li>
 												<?php
 												/* translators: %d: number of additional findings not shown */
-												printf( esc_html__( 'and %d more.', 'adc-security' ), count( $vulns['findings'] ) - 10 );
+												printf( esc_html__( 'and %d more.', 'adc-security' ), count( $vuln_findings ) - 10 );
 												?>
 											</li>
 										<?php endif; ?>
